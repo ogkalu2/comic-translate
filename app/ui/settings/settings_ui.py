@@ -89,6 +89,7 @@ class SettingsPageUI(QtWidgets.QWidget):
             'Deutsch', 
             'Español', 
             'Italiano', 
+            'Türkçe',
         ]
         
         self.nav_cards = []  
@@ -105,6 +106,7 @@ class SettingsPageUI(QtWidgets.QWidget):
             "Deutsch": "Deutsch",
             "Español": "Español",
             "Italiano": "Italiano",
+            "Türkçe": "Türkçe",
 
             # Theme mappings
             self.tr("Dark"): "Dark",
