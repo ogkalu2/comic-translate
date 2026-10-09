@@ -16,40 +16,54 @@ MORPH_TOPHAT = 'tophat'
 MORPH_BLACKHAT = 'blackhat'
 
 
+def _repeated_rect(mask: np.ndarray, se: np.ndarray, iterations: int, operation):
+    # Repeated odd rectangular windows have one equivalent larger window.
+    # Separating its axes avoids work proportional to the rectangle's area.
+    if (iterations > 1 and mask.dtype in (np.dtype("uint8"), np.dtype("bool"))
+            and se.ndim == 2 and all(size % 2 for size in se.shape) and np.all(se)):
+        height, width = (1 + iterations * (size - 1) for size in se.shape)
+        out = mask.copy()
+        if width > 1:
+            out = operation(out, np.ones((1, width), dtype=bool))
+        if height > 1:
+            out = operation(out, np.ones((height, 1), dtype=bool))
+        return out
+    out = mask.copy()
+    for _ in range(iterations):
+        out = operation(out, se)
+    return out
+
+
 def dilate(mask: np.ndarray, kernel: np.ndarray, iterations: int = 1) -> np.ndarray:
     """Apply dilation morphological operation to a mask.
-    
+
     Args:
         mask: Input mask
         kernel: a 2D numpy array kernel
         iterations: Number of iterations
     """
     se = (kernel > 0).astype(bool)
-    out = mask.copy()
-    for _ in range(iterations):
-        out = mh.dilate(out, se)
+    out = _repeated_rect(mask, se, iterations, mh.dilate)
     return (out > 0).astype(np.uint8)*255
 
 
 def erode(mask: np.ndarray, kernel: np.ndarray, iterations: int = 1) -> np.ndarray:
     """Apply erosion morphological operation to a mask.
-    
+
     Args:
         mask: Input mask
         kernel: a 2D numpy array kernel
         iterations: Number of iterations
     """
     se = (kernel > 0).astype(bool)
-    out = mask.copy()
-    for _ in range(iterations):
-        out = mh.erode(out, se)
+    out = _repeated_rect(mask, se, iterations, mh.erode)
     return (out > 0).astype(np.uint8)*255
 
 
 def morphology_ex(image: np.ndarray, op: str, kernel: np.ndarray) -> np.ndarray:
     # Convert OpenCV kernel to Mahotas structuring element
     Bc = kernel.astype(bool)
-    
+
     if op == MORPH_OPEN:  # cv2.MORPH_OPEN
         return mh.open(image, Bc)
     elif op == MORPH_CLOSE:  # cv2.MORPH_CLOSE
@@ -62,7 +76,7 @@ def morphology_ex(image: np.ndarray, op: str, kernel: np.ndarray) -> np.ndarray:
         return mh.close(image, Bc) - image
     else:
         raise ValueError(f"Unsupported operation: {op}")
-    
+
 
 def get_structuring_element(shape: int, ksize: tuple) -> np.ndarray:
     """
@@ -109,11 +123,11 @@ def get_structuring_element(shape: int, ksize: tuple) -> np.ndarray:
 
 def close_holes(mask: np.ndarray) -> np.ndarray:
     """Fill holes in a binary mask using Mahotas.
-    
+
     Args:
         mask: Input binary mask
-        
+
     Returns:
         Hole-filled boolean mask
     """
-    return mh.close_holes(mask > 0)
+    return mh.close_holes(mask > 0)

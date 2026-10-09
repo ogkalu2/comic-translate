@@ -41,7 +41,9 @@ class CacheManager:
         image_hash = self._generate_image_hash(image)
         if device is None:
             device = "unknown"
-        return (image_hash, ocr_model, source_lang, device)
+        # Changing the Default implementation must invalidate saved OCR results.
+        model_key = f"{ocr_model}:comic-ppocr-v0.2-imkit-2" if ocr_model == "Default" else ocr_model
+        return (image_hash, model_key, source_lang, device)
 
     def _get_block_id(self, block):
         """Generate a unique identifier for a text block based on its position"""
@@ -353,4 +355,4 @@ class CacheManager:
                 continue
             cached_translation = self._get_cached_translation_for_block(cache_key, block)
             if cached_translation is not None: 
-                block.translation = cached_translation  
+                block.translation = cached_translation

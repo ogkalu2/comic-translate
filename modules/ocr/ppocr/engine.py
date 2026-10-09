@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from typing import Any, List, Tuple, Optional
 import numpy as np
-import onnxruntime as ort
 
 from modules.ocr.base import OCREngine
 from modules.utils.textblock import TextBlock
@@ -11,13 +10,21 @@ from modules.utils.language_utils import is_no_space_lang, normalize_script
 from modules.utils.device import get_providers
 from modules.utils.download import ModelDownloader, ModelID
 from modules.utils.onnx import make_session
-from .preprocessing import det_preprocess, crop_quad, rec_resize_norm
-from .postprocessing import DBPostProcessor, CTCLabelDecoder
+from modules.utils.ppocr import (
+	LINE_DETECTOR_ID, detector_input, detector_quads, line_crop,
+	recognition_input, session_options,
+)
+from modules.detection.comic_ppocr_lines import (
+	annotate_blocks_with_comic_ppocr_lines, infer_direction, sort_lines,
+)
+from .preprocessing import crop_quad
+from .postprocessing import CTCLabelDecoder
 
 
 LANG_TO_REC_MODEL: dict[str, ModelID] = {
 	'ch': ModelID.PPOCR_V6_REC_SMALL,
-	'ja': ModelID.PPOCR_V6_REC_SMALL,
+	'ja': ModelID.MANGA_PPOCR_REC,
+	'fallback': ModelID.PPOCR_V6_REC_SMALL,
 	'en': ModelID.PPOCR_V5_REC_EN_MOBILE,
 	'ko': ModelID.PPOCR_V5_REC_KOREAN_MOBILE,
 	'latin': ModelID.PPOCR_V5_REC_LATIN_MOBILE,
@@ -30,20 +37,11 @@ JA_SMALL_LINE_AREA_RATIO = 0.75
 
 
 def _make_ppocr_session_options(threads: int = 4):
-	opts = ort.SessionOptions()
-	opts.log_severity_level = 3
-	opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
-	opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-	opts.intra_op_num_threads = threads
-	opts.inter_op_num_threads = 1
-	opts.enable_cpu_mem_arena = True
-	opts.enable_mem_pattern = True
-	return opts
+	return session_options(threads)
 
 
 class PPOCRv5Engine(OCREngine):
-	"""Lightweight PP-OCRv5 ONNX pipeline (det + rec).
-	"""
+	"""PP-OCR ONNX recognition with the Kellenok comic line recipe."""
 
 	def __init__(self):
 		# Sessions are created lazily in initialize(); keep startup light.
@@ -52,15 +50,10 @@ class PPOCRv5Engine(OCREngine):
 		self.use_text_lines = True
 		self.det_model = 'mobile'
 		self.device = 'cpu'
-		self.det_post = DBPostProcessor(
-			thresh=0.3, 
-			box_thresh=0.5, 
-			unclip_ratio=2.0, 
-			use_dilation=False
-		)
+		self.lang = 'ch'
 		self.decoder: Optional[CTCLabelDecoder] = None
 		self.rec_img_shape = (3, 48, 320)
-		self.rec_batch_size = 8
+		self.rec_batch_size = 16
 		self.rec_threads = 4
 
 	def initialize(
@@ -72,14 +65,10 @@ class PPOCRv5Engine(OCREngine):
 	) -> None:
 		self.det_model = det_model
 		self.device = device
+		self.lang = lang
 		self.use_text_lines = use_text_lines
-		self.rec_batch_size = 1 if lang == 'latin' else 8
-		if lang == 'latin':
-			self.rec_threads = 3
-		elif lang == 'ko':
-			self.rec_threads = 6
-		else:
-			self.rec_threads = 4
+		self.rec_batch_size = 16
+		self.rec_threads = 4
 		rec_id = LANG_TO_REC_MODEL.get(lang, ModelID.PPOCR_V6_REC_SMALL)
 		ModelDownloader.ensure([rec_id])
 
@@ -108,73 +97,77 @@ class PPOCRv5Engine(OCREngine):
 	def _det_infer(self, img: np.ndarray) -> Tuple[np.ndarray, List[float]]:
 		self._ensure_det_session()
 		assert self.det_sess is not None
-		inp = det_preprocess(img, limit_side_len=960, limit_type='min')
+		inp = detector_input(img)
 		input_name = self.det_sess.get_inputs()[0].name
 		output_name = self.det_sess.get_outputs()[0].name
 		pred = self.det_sess.run([output_name], {input_name: inp})[0]
-		boxes, scores = self.det_post(pred, (img.shape[0], img.shape[1]))
-		return boxes, scores
+		quads = detector_quads(pred, img.shape[0], img.shape[1])
+		boxes = np.asarray(quads, dtype=np.int32).reshape(-1, 4, 2)
+		return boxes, [1.0] * len(boxes)
 
 	def _ensure_det_session(self) -> None:
 		if self.det_sess is not None:
 			return
-		det_id = ModelID.PPOCR_V5_DET_MOBILE if self.det_model == 'mobile' else ModelID.PPOCR_V5_DET_SERVER
+		det_id = ModelID.COMIC_PPOCR_DET
 		ModelDownloader.ensure([det_id])
 		det_path = ModelDownloader.primary_path(det_id)
 		providers = get_providers(self.device)
-		sess_opt = ort.SessionOptions()
-		sess_opt.log_severity_level = 3
+		sess_opt = session_options()
 		self.det_sess = make_session(det_path, sess_options=sess_opt, providers=providers)
 
 	def _rec_infer(self, crops: List[np.ndarray]) -> Tuple[List[str], List[float]]:
 		assert self.rec_sess is not None and self.decoder is not None
 		if not crops:
 			return [], []
-		# Batch by exact padded recognition width to reduce wasted padding.
-		target_widths = [_rec_target_width(crop, self.rec_img_shape) for crop in crops]
+		# Natural-width BGR tensors; batch equal widths across the whole page.
+		prepared = [recognition_input(crop) for crop in crops]
 		texts = [""] * len(crops)
 		confs = [0.0] * len(crops)
 		buckets: dict[int, list[int]] = {}
-		for crop_index, target_w in enumerate(target_widths):
-			buckets.setdefault(target_w, []).append(crop_index)
+		for crop_index, tensor in enumerate(prepared):
+			buckets.setdefault(tensor.shape[-1], []).append(crop_index)
 		inp_name = self.rec_sess.get_inputs()[0].name
 		out_name = self.rec_sess.get_outputs()[0].name
 		for target_w, idxs in buckets.items():
-			max_ratio = target_w / float(self.rec_img_shape[1])
-			batch = [
-				rec_resize_norm(crops[crop_index], self.rec_img_shape, max_ratio)[None, ...]
-				for crop_index in idxs
-			]
-			x = np.concatenate(batch, axis=0).astype(np.float32)
-			logits = self.rec_sess.run([out_name], {inp_name: x})[0]  # (N, T, C) or (N, C, T)
-			if logits.ndim == 3 and logits.shape[1] > logits.shape[2]:
-				# If output is (N, C, T), transpose to (N, T, C)
-				logits = np.transpose(logits, (0, 2, 1))
-			# Match PaddleOCR behavior: do not drop characters by per-step prob threshold
-			dec_texts, dec_confs = self.decoder(logits, prob_threshold=0.0)
-			for oi, t, s in zip(idxs, dec_texts, dec_confs):
-				texts[oi] = t
-				confs[oi] = float(s)
+			classes = len(self.decoder.dict_chars) + 2
+			logits_bytes = max(1, (target_w + 3) // 4) * classes * 4
+			batch_size = max(1, min(self.rec_batch_size, (32 * 1024 * 1024) // logits_bytes))
+			for start in range(0, len(idxs), batch_size):
+				batch_indices = idxs[start:start + batch_size]
+				x = np.stack([prepared[index] for index in batch_indices])
+				logits = self.rec_sess.run([out_name], {inp_name: x})[0]
+				class_counts = {classes, classes - 1, classes - 2}
+				if logits.ndim == 3 and logits.shape[-1] not in class_counts and logits.shape[1] in class_counts:
+					logits = np.transpose(logits, (0, 2, 1))
+				# Greedy CTC without dropping low-confidence characters.
+				dec_texts, dec_confs = self.decoder(logits, prob_threshold=0.0)
+				for oi, text, confidence in zip(batch_indices, dec_texts, dec_confs):
+					texts[oi] = text
+					confs[oi] = float(confidence)
 		return texts, confs
 
 	def process_image(self, img: np.ndarray, blk_list: List[TextBlock]) -> List[TextBlock]:
 		if self.rec_sess is None or self.decoder is None:
 			return blk_list
-		if self.use_text_lines and any(getattr(blk, 'lines', None) for blk in blk_list):
+		if self.use_text_lines:
+			# Saved/manual blocks may still carry heuristic lines. Fresh detections
+			# retain their provenance through TextBlock.deep_copy and need no rerun.
+			missing = [blk for blk in blk_list if getattr(blk, 'line_detector', '') != LINE_DETECTOR_ID]
+			if missing:
+				annotate_blocks_with_comic_ppocr_lines(img, missing, device=self.device)
 			# Batch all blocks' line crops together so width-bucketing happens
 			# across the whole page, not once per block (fewer ORT calls).
 			block_crops: list[list[np.ndarray]] = []
 			block_lines: list[list[Any]] = []
 			all_crops: list[np.ndarray] = []
 			for blk in blk_list:
-				lines = getattr(blk, 'lines', None) or [blk.xyxy]
-				rotate_vertical = _should_rotate_line_crops(blk)
-				if (
-					(getattr(blk, 'direction', '') or '').strip().lower() == 'vertical'
-					and not rotate_vertical
-				):
-					lines = [blk.xyxy]
-				crops = [_crop_line(img, line, rotate_vertical) for line in lines]
+				lines = getattr(blk, 'lines', None) or []
+				if not getattr(blk, 'source_lang', ''):
+					blk.source_lang = {'ch': 'zh', 'latin': 'en', 'eslav': 'ru', 'fallback': 'zh'}.get(self.lang, self.lang)
+				blk.direction = infer_direction(lines, blk.xyxy, blk.source_lang)
+				lines = sort_lines(lines, blk.direction)
+				blk.lines = lines
+				crops = [line_crop(img, line) for line in lines]
 				valid_lines: list[Any] = []
 				valid_crops: list[np.ndarray] = []
 				for line, crop in zip(lines, crops):
@@ -205,7 +198,7 @@ class PPOCRv5Engine(OCREngine):
 		valid_detections = [
 			(quad, crop)
 			for quad in boxes
-			if (crop := crop_quad(img, quad.astype(np.float32))) is not None and crop.size > 0
+			if (crop := line_crop(img, quad)) is not None and crop.size > 0
 		]
 		if not valid_detections:
 			return blk_list

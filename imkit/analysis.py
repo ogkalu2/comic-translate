@@ -205,6 +205,18 @@ def contour_area(contour: np.ndarray):
     return area
 
 
+def arc_length(contour: np.ndarray, closed: bool = False) -> float:
+    """Return the perimeter/length of an (N, 2) or (N, 1, 2) contour."""
+    points = np.asarray(contour, dtype=np.float64).reshape(-1, 2)
+    if len(points) < 2:
+        return 0.0
+    edges = np.diff(points, axis=0)
+    length = float(np.linalg.norm(edges, axis=1).sum())
+    if closed:
+        length += float(np.linalg.norm(points[0] - points[-1]))
+    return length
+
+
 def draw_contours(
     image: np.ndarray, 
     contours: list, 

@@ -6,7 +6,7 @@ from ..utils.textblock import TextBlock
 from .utils.geometry import does_rectangle_fit, do_rectangles_overlap, \
     merge_overlapping_boxes
 from .font.engine import extract_foreground_color
-from .heuristic_lines import annotate_blocks_with_heuristic_lines
+from .comic_ppocr_lines import annotate_blocks_with_comic_ppocr_lines
 from .backend import resolve_detection_backend
 from modules.utils.device import resolve_device
 from .utils.content import filter_and_fix_bboxes
@@ -131,11 +131,9 @@ class DetectionEngine(ABC):
                 )
         
         try:
-            backend = resolve_detection_backend(getattr(self, "backend", None))
-            device = resolve_device(self.settings.is_gpu_enabled(), backend) if self.settings else "cpu"
-            _ = backend, device
-            annotate_blocks_with_heuristic_lines(image, text_blocks)
+            device = resolve_device(self.settings.is_gpu_enabled(), "onnx") if self.settings else "cpu"
+            text_blocks = annotate_blocks_with_comic_ppocr_lines(image, text_blocks, device=device)
         except Exception as e:
-            print(f"Failed to build heuristic text lines: {e}")
+            print(f"Failed to detect comic text lines: {e}")
 
         return text_blocks

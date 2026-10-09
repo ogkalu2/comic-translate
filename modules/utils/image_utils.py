@@ -221,6 +221,7 @@ def clip_mask_components_to_bubble(
     seed_bbox=None,
     dilate_kernel_size: int = 0,
     dilate_iterations: int = 1,
+    bubble_clip: np.ndarray | None = None,
 ) -> np.ndarray:
     """
     Clips a mask to a speech bubble by filtering connected components.
@@ -231,14 +232,15 @@ def clip_mask_components_to_bubble(
     4. If dilate_kernel_size > 0, dilates the kept components and clips the dilated area to the bubble clip mask
        while unioning/preserving the original undilated kept components.
     """
-    bubble_clip = build_bubble_clip_mask(
-        mask.shape[:2],
-        bounds,
-        bubble_xyxy,
-        inset=inset,
-        image=image,
-        seed_bbox=seed_bbox,
-    )
+    if bubble_clip is None:
+        bubble_clip = build_bubble_clip_mask(
+            mask.shape[:2],
+            bounds,
+            bubble_xyxy,
+            inset=inset,
+            image=image,
+            seed_bbox=seed_bbox,
+        )
     if bubble_clip is None:
         if dilate_kernel_size > 0:
             dil_kernel = np.ones((dilate_kernel_size, dilate_kernel_size), np.uint8)

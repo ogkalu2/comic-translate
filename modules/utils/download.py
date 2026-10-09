@@ -75,6 +75,8 @@ class ModelID(Enum):
     PPOCR_V5_REC_SERVER = "ppocr-v5-rec-ch-server"
     PPOCR_V5_REC_MOBILE_TORCH = "ppocr-v5-rec-ch-mobile-torch"
     PPOCR_V6_REC_SMALL = "ppocr-v6-rec-ch-small"
+    COMIC_PPOCR_DET = "comic-ppocr-det"
+    MANGA_PPOCR_REC = "manga-ppocr-rec"
     
     # PPOCRv5 Recognition Models - Other Languages
     PPOCR_V5_REC_EN_MOBILE = "ppocr-v5-rec-en-mobile"
@@ -518,6 +520,25 @@ def _register_defaults():
             'b5f2bfe2bdd9448429e3e82b51c789775d9b42f2403d082b00662eb77e401c5d',
         ],
         save_dir=os.path.join(models_base_dir, 'ocr', 'ppocr-v6-onnx')
+    ))
+
+    ModelDownloader.register(ModelSpec(
+        id=ModelID.COMIC_PPOCR_DET,
+        url='https://huggingface.co/ogkalu/ppocr-v6-onnx/resolve/main/',
+        files=['manga_det_v0.2.onnx'],
+        sha256=['d132078c46e292b226fb5a2ca52a7612ad319262dfdf493e7d8e3be435295978'],
+        save_dir=os.path.join(models_base_dir, 'detection', 'comic-ppocr')
+    ))
+
+    ModelDownloader.register(ModelSpec(
+        id=ModelID.MANGA_PPOCR_REC,
+        url='https://huggingface.co/ogkalu/ppocr-v6-onnx/resolve/main/',
+        files=['manga_rec_v0.2.onnx', 'PP-OCRv6_small_rec.txt'],
+        sha256=[
+            'de12c84c63e62c80339e882e675983d886670dcb6f0147e1ed041afd6fa81888',
+            'b5f2bfe2bdd9448429e3e82b51c789775d9b42f2403d082b00662eb77e401c5d',
+        ],
+        save_dir=os.path.join(models_base_dir, 'ocr', 'manga-ppocr')
     ))
 
     ModelDownloader.register(ModelSpec(

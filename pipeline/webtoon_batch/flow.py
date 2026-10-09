@@ -10,7 +10,8 @@ from PIL import Image, UnidentifiedImageError
 
 from app.path_materialization import ensure_path_materialized
 from modules.utils.textblock import sort_blk_list
-from modules.detection.heuristic_lines import annotate_blocks_with_heuristic_lines
+from modules.detection.comic_ppocr_lines import annotate_blocks_with_comic_ppocr_lines
+from modules.utils.device import resolve_device
 from modules.utils.language_utils import to_canonical_language_name
 from pipeline.virtual_page import VirtualPage
 
@@ -651,7 +652,8 @@ class FlowMixin:
                 )
                 if split_owned_blocks:
                     try:
-                        annotate_blocks_with_heuristic_lines(ocr_image, split_owned_blocks, source_lang)
+                        device = resolve_device(self.main_page.settings_page.is_gpu_enabled(), "onnx")
+                        annotate_blocks_with_comic_ppocr_lines(ocr_image, split_owned_blocks, source_lang, device=device)
                     except Exception as e:
                         logger.warning("Failed to run unified line detection on seam split: %s", e)
                 ocr_blocks = regular_blocks + split_owned_blocks

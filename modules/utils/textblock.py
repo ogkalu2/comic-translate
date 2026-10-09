@@ -31,6 +31,7 @@ class TextBlock(object):
                  max_font_size: int = 0,
                  font_color: str|tuple = (),
                  direction: str = "",
+                 line_detector: str = "",
                  **kwargs) -> None:
         
         self.xyxy = text_bbox
@@ -57,6 +58,7 @@ class TextBlock(object):
         self.max_font_size = max_font_size
         self.font_color = font_color
         self.direction = direction
+        self.line_detector = line_detector
 
     @property
     def xywh(self):
@@ -92,6 +94,7 @@ class TextBlock(object):
         
         # Copy simple attributes
         new_block.text_class = self.text_class
+        new_block.line_detector = getattr(self, 'line_detector', '')
         new_block.angle = self.angle
         new_block.tr_origin_point = copy.deepcopy(self.tr_origin_point)
         new_block.lines = copy.deepcopy(self.lines)

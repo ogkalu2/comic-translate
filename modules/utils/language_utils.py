@@ -116,8 +116,8 @@ def normalize_script(script: str) -> str:
 
 
 def get_ocr_bucket_for_script(script: str) -> str:
-    """Resolve a detected OSD script label to an OCR engine bucket, defaulting to Chinese OCR."""
-    return SCRIPT_TO_OCR_BUCKET.get(normalize_script(script), "chinese")
+    """Resolve an OSD script to an OCR bucket, using PP-OCRv6 small for unsupported scripts."""
+    return SCRIPT_TO_OCR_BUCKET.get(normalize_script(script), "fallback")
 
 
 def get_lang_code_for_script(script: str) -> str:

@@ -9,8 +9,8 @@ from PIL import Image
 
 from modules.utils.download import ModelDownloader, ModelID
 from modules.utils.textblock import TextBlock
-from .heuristic_lines.core import _detect_lines_and_direction_in_crop
-from .heuristic_lines.geometry import _line_axis_box
+from .comic_ppocr_lines import annotate_blocks_with_comic_ppocr_lines
+from modules.utils.ppocr import LINE_DETECTOR_ID, line_axis_box as _line_axis_box
 
 INPUT_HEIGHT = 48
 NULL_CHAR = 0   # unicharset index 0 ("NULL")
@@ -41,16 +41,11 @@ def _black_white(gray: np.ndarray) -> tuple[float, float]:
     maxes = np.zeros(256, dtype=np.int64)
     if w >= 3:
         row = gray[h // 2, :].astype(np.int64)
-        prev = row[0]
-        curr = row[1]
-        for x in range(1, w - 1):
-            nxt = row[x + 1]
-            if (curr < prev and curr <= nxt) or (curr <= prev and curr < nxt):
-                mins[curr] += 1
-            if (curr > prev and curr >= nxt) or (curr >= prev and curr > nxt):
-                maxes[curr] += 1
-            prev = curr
-            curr = nxt
+        previous, current, following = row[:-2], row[1:-1], row[2:]
+        minima = ((current < previous) & (current <= following)) | ((current <= previous) & (current < following))
+        maxima = ((current > previous) & (current >= following)) | ((current >= previous) & (current > following))
+        mins = np.bincount(current[minima], minlength=256)
+        maxes = np.bincount(current[maxima], minlength=256)
     if mins.sum() == 0:
         mins[0] = 1
     if maxes.sum() == 0:
@@ -138,8 +133,9 @@ def _largest_line_crop(image: np.ndarray, blk: TextBlock) -> tuple[np.ndarray, s
 
     crop = image[y1:y2, x1:x2]
 
-    # Reuse the heuristic lines annotated at detection time (image coordinates);
-    # only fall back to a fresh per-crop detection when they are missing.
+    # Reuse comic lines from detection; saved/manual blocks need annotation once.
+    if getattr(blk, "line_detector", "") != LINE_DETECTOR_ID:
+        annotate_blocks_with_comic_ppocr_lines(image, [blk])
     lines = getattr(blk, "lines", None)
     direction = getattr(blk, "direction", None)
     if lines and direction in ("horizontal", "vertical"):
@@ -147,11 +143,7 @@ def _largest_line_crop(image: np.ndarray, blk: TextBlock) -> tuple[np.ndarray, s
         lx1, ly1, lx2, ly2 = _line_axis_box(best)
         lx1, ly1, lx2, ly2 = lx1 - x1, ly1 - y1, lx2 - x1, ly2 - y1
     else:
-        rel_lines, direction = _detect_lines_and_direction_in_crop(crop, getattr(blk, "source_lang", ""))
-        if not rel_lines:
-            return crop, direction
-        best = max(rel_lines, key=_line_area)
-        lx1, ly1, lx2, ly2 = _line_axis_box(best)
+        return None
 
     ch, cw = crop.shape[:2]
     lx1, ly1 = max(0, lx1), max(0, ly1)

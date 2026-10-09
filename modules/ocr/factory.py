@@ -159,7 +159,7 @@ class OCRFactory:
             'Gemini-2.5-Flash-Lite': lambda s: cls._create_gemini_ocr(s, ocr_model),
         }
         
-        make_japanese = lambda s: cls._create_manga_ocr(s, effective_backend)
+        make_japanese = lambda s: cls._create_ppocr(s, 'ja', effective_backend)
         make_korean = lambda s: cls._create_ppocr(s, 'ko', effective_backend)
         make_chinese = lambda s: cls._create_ppocr(s, 'ch', effective_backend)
         make_cyrillic = lambda s: cls._create_ppocr(s, 'ru', effective_backend)
@@ -173,6 +173,7 @@ class OCRFactory:
             'japanese': make_japanese,
             'korean': make_korean,
             'chinese': make_chinese,
+            'fallback': lambda s: cls._create_ppocr(s, 'fallback', effective_backend),
         }
 
         # Explicit language names (for Default model) that map 1:1 onto a script bucket.
@@ -202,6 +203,8 @@ class OCRFactory:
         # For Default, use language-specific engines
         if ocr_model == 'Default' and source_lang_english in language_factories:
             return language_factories[source_lang_english](settings)
+        if ocr_model == 'Default':
+            return cls._create_ppocr(settings, 'fallback', effective_backend)
         
         return 
     
@@ -260,6 +263,9 @@ class OCRFactory:
     
     @staticmethod
     def _create_ppocr(settings, lang: str, backend: str = 'onnx') -> OCREngine:
+        # The manga and v6-small fallback checkpoints are ONNX assets.
+        if lang in {'ja', 'ch', 'fallback'}:
+            backend = 'onnx'
         device = resolve_device(settings.is_gpu_enabled(), backend)
         if backend.lower() == 'torch' and torch_available():
             from .ppocr.torch.engine import PPOCRv5TorchEngine

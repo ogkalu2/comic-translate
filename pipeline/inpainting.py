@@ -9,6 +9,8 @@ from PySide6.QtGui import QColor, QImage, QPainter, QPen, QBrush
 
 from modules.utils.device import resolve_device
 from modules.utils.image_utils import build_block_mask_data, build_bubble_clip_mask, clip_mask_to_bubble, clip_mask_components_to_bubble
+from modules.utils.bubble_interior import refine_closed_bubble_interior
+from modules.utils.image_statistics import pixel_median, pixel_quantiles
 from modules.utils.pipeline_config import inpaint_map, get_config, get_inpainter_backend
 from modules.utils.textblock import adjust_text_line_coordinates
 from pipeline.inpainting_boxes import merge_overlapping_padded_boxes
@@ -18,6 +20,8 @@ logger = logging.getLogger(__name__)
 
 FAST_FILL_BUBBLE_INSET = 7
 FAST_FILL_UNIFORM_COLOR_TOLERANCE = 12
+FAST_FILL_PIXEL_COLOR_TOLERANCE = 20
+FAST_FILL_SPATIAL_BLUE_TOLERANCE = 24
 FAST_FILL_MIN_UNIFORM_COVERAGE = 0.94
 
 
@@ -346,7 +350,9 @@ class InpaintingHandler:
         pixels_u16 = pixels.astype(np.uint16)
         quantized = pixels_u16 // 16
         keys = (quantized[:, 0] << 8) | (quantized[:, 1] << 4) | quantized[:, 2]
-        unique_keys, inverse, counts = np.unique(keys, return_inverse=True, return_counts=True)
+        histogram = np.bincount(keys, minlength=4096)
+        unique_keys = np.flatnonzero(histogram)
+        counts = histogram[unique_keys]
         if unique_keys.size == 0:
             return None, "no-quantized-clusters"
 
@@ -357,12 +363,11 @@ class InpaintingHandler:
             count = int(counts[key_index])
             if count < min_cluster:
                 continue
-            cluster = pixels[inverse == key_index].astype(np.float32)
+            cluster = pixels[keys == unique_keys[key_index]]
             if cluster.size == 0:
                 continue
-            median = np.median(cluster, axis=0)
-            p10 = np.percentile(cluster, 10, axis=0)
-            p90 = np.percentile(cluster, 90, axis=0)
+            p10, median, p90 = pixel_quantiles(cluster, [10, 50, 90])
+            median = median.astype(np.float32) if cluster.dtype == np.uint8 else pixel_median(cluster)
             spread = p90 - p10
             candidates.append({
                 "count": count,
@@ -411,12 +416,25 @@ class InpaintingHandler:
             f"brightness={selected['brightness']:.1f},spread={selected['spread']:.1f}"
         )
 
+    def _get_fast_fill_bubble_mask(self, image, block, bounds):
+        return self._get_fast_fill_bubble_masks(image, block, bounds)[1]
+
+    def _get_fast_fill_bubble_masks(self, image, block, bounds):
+        x1, y1, x2, y2 = bounds
+        crop = image[y1:y2, x1:x2]
+        approximate = build_bubble_clip_mask(
+            crop.shape[:2], bounds, block.bubble_xyxy,
+            inset=FAST_FILL_BUBBLE_INSET, image=image, seed_bbox=block.xyxy,
+        )
+        return approximate, None if approximate is None else refine_closed_bubble_interior(crop, approximate)
+
     def _is_fast_fill_bubble_background_uniform(
         self,
         image: np.ndarray,
         block,
         bounds: tuple[int, int, int, int],
         crop_mask: np.ndarray,
+        bubble_mask: np.ndarray | None = None,
     ) -> tuple[bool, str]:
         """Reject flat fills when the bubble preserves visible underlying artwork."""
         x1, y1, x2, y2 = bounds
@@ -424,14 +442,8 @@ class InpaintingHandler:
         if crop.size == 0 or crop.ndim != 3 or crop.shape[2] < 3:
             return False, "bubble-background-invalid"
 
-        bubble_mask = build_bubble_clip_mask(
-            crop.shape[:2],
-            bounds,
-            block.bubble_xyxy,
-            inset=FAST_FILL_BUBBLE_INSET,
-            image=image,
-            seed_bbox=block.xyxy,
-        )
+        if bubble_mask is None:
+            bubble_mask = self._get_fast_fill_bubble_mask(image, block, bounds)
         if bubble_mask is None:
             return False, "bubble-background-unavailable"
 
@@ -443,15 +455,18 @@ class InpaintingHandler:
             np.ones((5, 5), np.uint8),
             iterations=2,
         ) > 0
-        sample_region = bubble_mask & ~mask_halo
+        sample_interior = imk.erode(bubble_mask, np.ones((3, 3), np.uint8), iterations=3) > 0
+        sample_region = sample_interior & ~mask_halo
         sample_count = int(np.count_nonzero(sample_region))
         if sample_count < 64:
             return False, f"bubble-background-too-small:{sample_count}"
 
-        pixels = crop[sample_region, :3].astype(np.float32)
-        median = np.median(pixels, axis=0)
+        pixels = crop[sample_region, :3]
+        if pixels.dtype != np.uint8:
+            pixels = pixels.astype(np.float32)
+        median = pixel_median(pixels)
         close_to_median = np.all(
-            np.abs(pixels - median) <= FAST_FILL_UNIFORM_COLOR_TOLERANCE,
+            np.abs(pixels - median) <= FAST_FILL_PIXEL_COLOR_TOLERANCE,
             axis=1,
         )
         uniform_coverage = float(np.count_nonzero(close_to_median)) / float(sample_count)
@@ -460,9 +475,11 @@ class InpaintingHandler:
 
         bubble_ys, bubble_xs = np.nonzero(bubble_mask)
         if bubble_ys.size and bubble_xs.size:
-            bubble_y1, bubble_y2 = int(bubble_ys.min()), int(bubble_ys.max()) + 1
-            bubble_x1, bubble_x2 = int(bubble_xs.min()), int(bubble_xs.max()) + 1
-            spatial_min_count = max(64, int(round(sample_count * 0.015)))
+            # Keep grid anchors stable when the recovered contour is inset.
+            bx1, by1, bx2, by2 = block.bubble_xyxy
+            bubble_y1, bubble_y2 = max(0, int(by1) - y1), min(crop.shape[0], int(by2) - y1)
+            bubble_x1, bubble_x2 = max(0, int(bx1) - x1), min(crop.shape[1], int(bx2) - x1)
+            spatial_min_count = max(32, int(round(sample_count * 0.015)))
             for grid_y in range(3):
                 cell_y1 = bubble_y1 + round(grid_y * (bubble_y2 - bubble_y1) / 3)
                 cell_y2 = bubble_y1 + round((grid_y + 1) * (bubble_y2 - bubble_y1) / 3)
@@ -473,10 +490,21 @@ class InpaintingHandler:
                     cell_count = int(np.count_nonzero(cell_region))
                     if cell_count < spatial_min_count:
                         continue
-                    cell_pixels = crop[cell_y1:cell_y2, cell_x1:cell_x2][cell_region, :3].astype(np.float32)
-                    cell_median = np.median(cell_pixels, axis=0)
-                    median_shift = float(np.max(np.abs(cell_median - median)))
-                    if median_shift > FAST_FILL_UNIFORM_COLOR_TOLERANCE:
+                    cell_pixels = crop[cell_y1:cell_y2, cell_x1:cell_x2][cell_region, :3]
+                    if cell_pixels.dtype != np.uint8:
+                        cell_pixels = cell_pixels.astype(np.float32)
+                    cell_median = pixel_median(cell_pixels)
+                    shifts = np.abs(cell_median - median)
+                    # Chroma ringing in scanned yellow fills primarily affects
+                    # blue. Keep the red/green tone checks at their old tolerance.
+                    median_shift = float(np.max(shifts))
+                    local_coverage = float(np.mean(np.all(
+                        np.abs(cell_pixels - median) <= FAST_FILL_SPATIAL_BLUE_TOLERANCE,
+                        axis=1,
+                    )))
+                    if (np.any(shifts[:2] > FAST_FILL_UNIFORM_COLOR_TOLERANCE)
+                            or shifts[2] > FAST_FILL_SPATIAL_BLUE_TOLERANCE
+                            or local_coverage < 0.80):
                         return False, (
                             "bubble-background-nonuniform:"
                             f"spatial-color-shift={median_shift:.1f},"
@@ -492,7 +520,7 @@ class InpaintingHandler:
         masked_count = int(np.count_nonzero(masked_bubble))
         masked_coverage = masked_count / float(max(1, bubble_count))
         if masked_count >= 64 and masked_coverage >= 0.20:
-            masked_median = np.median(crop[masked_bubble, :3].astype(np.float32), axis=0)
+            masked_median = pixel_median(crop[masked_bubble, :3])
             median_shift = float(np.max(np.abs(masked_median - median)))
             if median_shift > FAST_FILL_UNIFORM_COLOR_TOLERANCE:
                 return False, (
@@ -568,8 +596,9 @@ class InpaintingHandler:
             if not np.any(residual_crop):
                 continue
             crop_mask = np.where(residual_crop > 0, 255, 0).astype(np.uint8)
+            bubble_clip, bubble_mask = self._get_fast_fill_bubble_masks(image, block, bounds)
             background_is_uniform, uniformity_reason = self._is_fast_fill_bubble_background_uniform(
-                image, block, bounds, crop_mask
+                image, block, bounds, crop_mask, bubble_mask=bubble_mask
             )
             if background_is_uniform:
                 uniformity_mask = self._get_fast_fill_uniformity_mask(
@@ -579,7 +608,7 @@ class InpaintingHandler:
                     crop_mask,
                 )
                 background_is_uniform, uniformity_reason = self._is_fast_fill_bubble_background_uniform(
-                    image, block, bounds, uniformity_mask
+                    image, block, bounds, uniformity_mask, bubble_mask=bubble_mask
                 )
             if not background_is_uniform:
                 logger.info("Inpaint fast-fill: block[%d] routed to NN (%s)", idx, uniformity_reason)
@@ -593,12 +622,17 @@ class InpaintingHandler:
                     inset=FAST_FILL_BUBBLE_INSET,
                     image=image,
                     seed_bbox=block.xyxy,
+                    bubble_clip=bubble_clip,
                 )
                 
             initial_overlap = int(np.count_nonzero(crop_mask))
             if initial_overlap <= 0:
                 continue
-            success, reason = self._fast_fill_block(cleaned_image, residual_mask, block, bounds, crop_mask)
+            # Segmentation also reads a five-pixel margin around the bubble;
+            # the ten-pixel bounds include that margin. Reuse only while the
+            # entire source region is unchanged by earlier overlapping fills.
+            reusable_mask = bubble_mask if np.array_equal(cleaned_image[y1:y2, x1:x2], image[y1:y2, x1:x2]) else None
+            success, reason = self._fast_fill_block(cleaned_image, residual_mask, block, bounds, crop_mask, bubble_mask=reusable_mask)
             if not success:
                 fallback_mask, fallback_bounds = build_block_mask_data(
                     image,
@@ -655,7 +689,7 @@ class InpaintingHandler:
                             reason = f"{reason}+retry_failed:{retry_reason}"
 
             cleaned_blocks += 1
-            cleaned_bubble_blocks.append(block)
+            cleaned_bubble_blocks.append((block, bounds, bubble_mask))
             remaining_overlap = int(np.count_nonzero(residual_mask[y1:y2, x1:x2]))
             logger.info(
                 "Inpaint fast-fill: block[%d] cleaned overlap=%d remaining=%d bounds=%s %s reason=%s",
@@ -670,15 +704,9 @@ class InpaintingHandler:
         if cleaned_blocks:
             bubble_scope = np.zeros(mask.shape, dtype=bool)
             bubble_allowed = np.zeros(mask.shape, dtype=bool)
-            for bubble_block in cleaned_bubble_blocks:
-                if getattr(bubble_block, "text_class", None) != "text_bubble" or getattr(bubble_block, "bubble_xyxy", None) is None:
-                    continue
-                bubble_bounds = self._get_fast_fill_bounds(bubble_block, image)
-                if bubble_bounds is None:
-                    continue
+            for _bubble_block, bubble_bounds, bubble_clip in cleaned_bubble_blocks:
                 bx1, by1, bx2, by2 = bubble_bounds
                 bubble_scope[by1:by2, bx1:bx2] = True
-                bubble_clip = build_bubble_clip_mask((by2 - by1, bx2 - bx1), bubble_bounds, bubble_block.bubble_xyxy, inset=FAST_FILL_BUBBLE_INSET, image=image, seed_bbox=bubble_block.xyxy)
                 if bubble_clip is not None:
                     bubble_allowed[by1:by2, bx1:bx2] |= bubble_clip
             spill = (residual_mask > 0) & bubble_scope & ~bubble_allowed
@@ -693,6 +721,7 @@ class InpaintingHandler:
         block,
         bounds: tuple[int, int, int, int],
         crop_mask: np.ndarray,
+        bubble_mask: np.ndarray | None = None,
     ) -> tuple[bool, str]:
         x1, y1, x2, y2 = bounds
         crop = cleaned_image[y1:y2, x1:x2]
@@ -700,6 +729,12 @@ class InpaintingHandler:
         masked_region, background_region = self._get_fast_fill_regions(block, bounds, crop_mask, residual_crop)
         if masked_region is None or background_region is None:
             return False, "invalid-regions"
+
+        if getattr(block, "text_class", None) == "text_bubble" and getattr(block, "bubble_xyxy", None) is not None:
+            if bubble_mask is None:
+                bubble_mask = self._get_fast_fill_bubble_mask(cleaned_image, block, bounds)
+            if bubble_mask is not None:
+                background_region = background_region & bubble_mask
 
         fill_color, color_reason = self._estimate_fast_fill_color(crop, masked_region, background_region)
         if fill_color is None:
@@ -709,14 +744,6 @@ class InpaintingHandler:
         applied_region = fill_region
         
         if getattr(block, "text_class", None) == "text_bubble" and getattr(block, "bubble_xyxy", None) is not None:
-            bubble_mask = build_bubble_clip_mask(
-                fill_region.shape[:2],
-                bounds,
-                block.bubble_xyxy,
-                inset=FAST_FILL_BUBBLE_INSET,
-                image=cleaned_image,
-                seed_bbox=block.xyxy,
-            )
             if bubble_mask is not None:
                 num_labels, labeled_fill = imk.connected_components(fill_region, connectivity=4)
                 overlapping_labels = np.unique(labeled_fill[bubble_mask])
@@ -737,7 +764,7 @@ class InpaintingHandler:
         if bubble_mask is not None:
             soft_mask = soft_mask * bubble_mask[..., np.newaxis]
         crop_f = crop.astype(np.float32)
-        fill_rgb = np.broadcast_to(fill_color, crop.shape).astype(np.float32)
+        fill_rgb = np.asarray(fill_color, dtype=np.float32).reshape(1, 1, -1)
         blended = crop_f * (1.0 - soft_mask) + fill_rgb * soft_mask
         cleaned_image[y1:y2, x1:x2] = np.clip(np.round(blended), 0, 255).astype(np.uint8)
         residual_crop[applied_region] = 0
@@ -748,7 +775,7 @@ class InpaintingHandler:
         if not np.any(residual_binary):
             return masked_region
 
-        num_labels, labels, _stats, _centroids = imk.connected_components_with_stats(
+        num_labels, labels = imk.connected_components(
             residual_binary,
             connectivity=8,
         )
@@ -780,13 +807,11 @@ class InpaintingHandler:
             return mask, 0
 
         pruned = mask.copy()
-        dropped_pixels = 0
-        for label in range(1, num_labels):
-            area = int(stats[label, imk.CC_STAT_AREA])
-            if area <= max_component_area:
-                component = labels == label
-                dropped_pixels += int(np.count_nonzero(pruned[component]))
-                pruned[component] = 0
+        small = stats[:, imk.CC_STAT_AREA] <= max_component_area
+        small[0] = False
+        dropped = small[labels]
+        dropped_pixels = int(np.count_nonzero(pruned[dropped]))
+        pruned[dropped] = 0
 
         return pruned, dropped_pixels
 
