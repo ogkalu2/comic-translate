@@ -8,7 +8,7 @@ from PySide6.QtCore import Qt, QRectF
 from PySide6.QtGui import QColor, QImage, QPainter, QPen, QBrush
 
 from modules.utils.device import resolve_device
-from modules.utils.image_utils import build_block_mask_data, build_bubble_clip_mask, clip_mask_to_bubble, clip_mask_components_to_bubble
+from modules.utils.image_utils import PreparedBlockMasks, build_block_mask_data, build_bubble_clip_mask, clip_mask_to_bubble, clip_mask_components_to_bubble
 from modules.utils.bubble_interior import refine_closed_bubble_interior
 from modules.utils.image_statistics import pixel_median, pixel_quantiles
 from modules.utils.pipeline_config import inpaint_map, get_config, get_inpainter_backend
@@ -25,7 +25,7 @@ FAST_FILL_SPATIAL_BLUE_TOLERANCE = 24
 FAST_FILL_MIN_UNIFORM_COVERAGE = 0.94
 
 
-def call_inpaint_image(inpainting_handler, image: np.ndarray, mask: np.ndarray, config, blk_list: list | None = None):
+def call_inpaint_image(inpainting_handler, image: np.ndarray, mask: np.ndarray, config, blk_list: list | None = None, prepared_masks: PreparedBlockMasks | None = None):
     inpaint_image = inpainting_handler.inpaint_image
     try:
         parameters = inspect.signature(inpaint_image).parameters
@@ -33,12 +33,17 @@ def call_inpaint_image(inpainting_handler, image: np.ndarray, mask: np.ndarray, 
             "blk_list" in parameters
             or any(param.kind == inspect.Parameter.VAR_KEYWORD for param in parameters.values())
         )
+        accepts_prepared_masks = ("prepared_masks" in parameters or any(param.kind == inspect.Parameter.VAR_KEYWORD for param in parameters.values()))
     except (TypeError, ValueError):
         accepts_blk_list = True
+        accepts_prepared_masks = False
 
+    kwargs = {}
     if accepts_blk_list:
-        return inpaint_image(image, mask, config, blk_list=blk_list)
-    return inpaint_image(image, mask, config)
+        kwargs["blk_list"] = blk_list
+    if prepared_masks is not None and accepts_prepared_masks:
+        kwargs["prepared_masks"] = prepared_masks
+    return inpaint_image(image, mask, config, **kwargs)
 
 
 class InpaintingHandler:
@@ -556,21 +561,23 @@ class InpaintingHandler:
             f"coverage={uniform_coverage:.3f},mask-coverage={masked_coverage:.3f}"
         )
 
+    def _get_prepared_block_mask(self, image, block, prepared_masks):
+        cached = None if prepared_masks is None else prepared_masks.get(image, block)
+        if cached is not None:
+            return cached
+        return build_block_mask_data(image, block, require_text_or_translation=False, clip_to_bubble=True)
+
     def _get_fast_fill_uniformity_mask(
         self,
         image: np.ndarray,
         block,
         bounds: tuple[int, int, int, int],
         fallback_mask: np.ndarray,
+        prepared_masks: PreparedBlockMasks | None = None,
     ) -> np.ndarray:
         """Build a block-local mask so GUI stroke dilation cannot hide bubble tones."""
         try:
-            block_mask, block_bounds = build_block_mask_data(
-                image,
-                block,
-                require_text_or_translation=False,
-                clip_to_bubble=True,
-            )
+            block_mask, block_bounds = self._get_prepared_block_mask(image, block, prepared_masks)
         except Exception as exc:
             logger.debug("Inpaint fast-fill: failed to rebuild routing mask: %s", exc)
             return fallback_mask
@@ -596,6 +603,7 @@ class InpaintingHandler:
         image: np.ndarray,
         mask: np.ndarray,
         blk_list: list | None,
+        prepared_masks: PreparedBlockMasks | None = None,
     ) -> tuple[np.ndarray, np.ndarray, int]:
         if image is None or mask is None or not np.any(mask) or not blk_list:
             return image.copy(), mask.copy(), 0
@@ -628,6 +636,7 @@ class InpaintingHandler:
                     block,
                     bounds,
                     crop_mask,
+                    prepared_masks,
                 )
                 background_is_uniform, uniformity_reason = self._is_fast_fill_bubble_background_uniform(
                     image, block, bounds, uniformity_mask, bubble_mask=bubble_mask
@@ -656,12 +665,7 @@ class InpaintingHandler:
             reusable_mask = bubble_mask if np.array_equal(cleaned_image[y1:y2, x1:x2], image[y1:y2, x1:x2]) else None
             success, reason = self._fast_fill_block(cleaned_image, residual_mask, block, bounds, crop_mask, bubble_mask=reusable_mask)
             if not success:
-                fallback_mask, fallback_bounds = build_block_mask_data(
-                    image,
-                    block,
-                    require_text_or_translation=False,
-                    clip_to_bubble=True,
-                )
+                fallback_mask, fallback_bounds = self._get_prepared_block_mask(image, block, prepared_masks)
                 if fallback_mask is None or fallback_bounds is None:
                     logger.info(
                         "Inpaint fast-fill: block[%d] failed without fallback mask (%s) overlap=%d reason=%s",
@@ -858,7 +862,7 @@ class InpaintingHandler:
         h = int(stats[label, imk.CC_STAT_HEIGHT])
         return num_labels - 1, int(stats[label, imk.CC_STAT_AREA]), (x, y, w, h)
 
-    def inpaint_image(self, image: np.ndarray, mask: np.ndarray, config, blk_list: list | None = None) -> np.ndarray:
+    def inpaint_image(self, image: np.ndarray, mask: np.ndarray, config, blk_list: list | None = None, prepared_masks: PreparedBlockMasks | None = None) -> np.ndarray:
         """
         Intelligently chooses between full-image and patch-based inpainting
         based on image size, number of text blocks, and total mask area.
@@ -868,7 +872,7 @@ class InpaintingHandler:
         if mask is None or not np.any(mask):
             return image.copy()
 
-        working_image, working_mask, cleaned_blocks = self._apply_fast_bubble_cleanup(image, mask, blk_list)
+        working_image, working_mask, cleaned_blocks = self._apply_fast_bubble_cleanup(image, mask, blk_list, prepared_masks)
         if cleaned_blocks:
             logger.info("Inpaint hybrid: fast-cleaned %d bubble blocks", cleaned_blocks)
         if working_mask is None or not np.any(working_mask):

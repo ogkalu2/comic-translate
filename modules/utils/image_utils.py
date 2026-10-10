@@ -8,6 +8,34 @@ from modules.utils.textblock import TextBlock
 from modules.detection.utils.content import get_inpaint_mask
 
 
+class PreparedBlockMasks:
+    """Block masks owned by one cleanup call over an unchanged source image."""
+
+    def __init__(self, image: np.ndarray):
+        self.image = image
+        self.entries = {}
+
+    @staticmethod
+    def _geometry(block):
+        bubble = getattr(block, "bubble_xyxy", None)
+        return (tuple(block.xyxy), None if bubble is None else tuple(bubble),
+                getattr(block, "text_class", None))
+
+    def store(self, image, block, padding, mask, bounds):
+        if image is self.image:
+            self.entries[id(block)] = (block, self._geometry(block), padding, mask, bounds)
+
+    def get(self, image, block, padding=5):
+        entry = self.entries.get(id(block))
+        if image is not self.image or entry is None:
+            return None
+        owner, geometry, saved_padding, mask, bounds = entry
+        if owner is not block or geometry != self._geometry(block) or saved_padding != padding:
+            return None
+        # Callers may modify a fallback mask; keep the prepared original intact.
+        return (None if mask is None else mask.copy()), bounds
+
+
 def build_bubble_clip_mask(
     mask_shape: tuple[int, int],
     bounds: tuple[int, int, int, int],
@@ -521,6 +549,7 @@ def collect_block_mask_data(
     default_padding: int = 5,
     require_text_or_translation: bool = True,
     clip_to_bubble: bool = True,
+    prepared_masks: PreparedBlockMasks | None = None,
 ) -> list[dict[str, Any]]:
     entries: list[dict[str, Any]] = []
     for blk in blk_list:
@@ -531,13 +560,15 @@ def collect_block_mask_data(
             require_text_or_translation=require_text_or_translation,
             clip_to_bubble=clip_to_bubble,
         )
+        if prepared_masks is not None and clip_to_bubble and (not require_text_or_translation or blk.text or blk.translation):
+            prepared_masks.store(img, blk, default_padding, crop_mask, bounds)
         if crop_mask is None or bounds is None:
             continue
         entries.append({"block": blk, "mask": crop_mask, "bounds": bounds})
     return entries
 
 
-def generate_mask(img: np.ndarray, blk_list: list[TextBlock], default_padding: int = 5) -> np.ndarray:
+def generate_mask(img: np.ndarray, blk_list: list[TextBlock], default_padding: int = 5, *, prepared_masks: PreparedBlockMasks | None = None) -> np.ndarray:
     """
     Generate a text-removal mask from filtered connected components and
     only lightly expand it to catch antialiasing around glyph edges.
@@ -545,7 +576,7 @@ def generate_mask(img: np.ndarray, blk_list: list[TextBlock], default_padding: i
     h, w, _ = img.shape
     mask = np.zeros((h, w), dtype=np.uint8)
 
-    for entry in collect_block_mask_data(img, blk_list, default_padding=default_padding):
+    for entry in collect_block_mask_data(img, blk_list, default_padding=default_padding, prepared_masks=prepared_masks):
         cx1, cy1, cx2, cy2 = entry["bounds"]
         crop_mask = entry["mask"]
         mask[cy1:cy2, cx1:cx2] = np.bitwise_or(mask[cy1:cy2, cx1:cx2], crop_mask)

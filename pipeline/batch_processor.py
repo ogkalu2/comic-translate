@@ -17,7 +17,7 @@ from modules.detection.processor import TextBlockDetector
 from modules.translation.processor import Translator
 from modules.utils.textblock import sort_blk_list
 from modules.utils.pipeline_config import get_config
-from modules.utils.image_utils import generate_mask, get_smart_text_color
+from modules.utils.image_utils import PreparedBlockMasks, generate_mask, get_smart_text_color
 from modules.utils.language_utils import get_language_code, is_no_space_lang
 from modules.utils.translator_utils import get_raw_translation, get_raw_text, format_translations, is_renderable_translation
 from modules.rendering.render import get_best_render_area, pyside_word_wrap, is_vertical_block
@@ -221,8 +221,9 @@ class BatchProcessor:
             candidates = [blk for blk in blk_list if blk.text and blk.text.strip()]
 
             def prepare_inpainting(blocks):
-                mask = generate_mask(image, blocks)
-                cleaned = call_inpaint_image(inpaint_worker, image, mask, config, blk_list=blocks)
+                prepared_masks = PreparedBlockMasks(image)
+                mask = generate_mask(image, blocks, prepared_masks=prepared_masks)
+                cleaned = call_inpaint_image(inpaint_worker, image, mask, config, blk_list=blocks, prepared_masks=prepared_masks)
                 return mask, imk.convert_scale_abs(cleaned)
 
             preparation = ParallelInpainting(candidates, prepare_inpainting)

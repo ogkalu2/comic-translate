@@ -13,7 +13,7 @@ from modules.detection.processor import TextBlockDetector
 from modules.translation.processor import Translator
 from modules.utils.device import resolve_device
 from modules.utils.exceptions import InsufficientCreditsException
-from modules.utils.image_utils import generate_mask
+from modules.utils.image_utils import PreparedBlockMasks, generate_mask
 from modules.utils.pipeline_config import get_config, get_inpainter_backend, inpaint_map
 from modules.utils.textblock import TextBlock, sort_blk_list
 from modules.utils.translator_utils import is_renderable_translation
@@ -207,11 +207,12 @@ class ChunkMixin:
             mask_blocks.append(mask_block)
         if not mask_blocks:
             return None, None
-        mask = generate_mask(image, mask_blocks)
+        prepared_masks = PreparedBlockMasks(image)
+        mask = generate_mask(image, mask_blocks, prepared_masks=prepared_masks)
         if mask is None or not np.any(mask):
             return None, None
         handler = inpainting_handler if inpainting_handler is not None else self.inpainting
-        inpainted = call_inpaint_image(handler, image, mask, config, blk_list=mask_blocks)
+        inpainted = call_inpaint_image(handler, image, mask, config, blk_list=mask_blocks, prepared_masks=prepared_masks)
         inpainted = imk.convert_scale_abs(inpainted)
         return mask, inpainted
 
