@@ -14,6 +14,9 @@ from modules.detection.comic_ppocr_lines import annotate_blocks_with_comic_ppocr
 from modules.utils.device import resolve_device
 from modules.utils.language_utils import to_canonical_language_name
 from pipeline.virtual_page import VirtualPage
+from pipeline.parallel_inpainting import ParallelInpainting
+from modules.utils.pipeline_config import get_config
+from modules.utils.translator_utils import is_renderable_translation
 
 if TYPE_CHECKING:
     from .processor import WebtoonBatchProcessor
@@ -677,19 +680,61 @@ class FlowMixin:
                         self.main_page.lang_mapping,
                     ),
                 )
-                self._run_translation_on_blocks(
-                    image=current_record["image"],
-                    blocks=ocr_blocks,
-                    source_lang=source_lang,
-                    target_lang=target_lang,
-                    image_path=current_record["path"],
-                )
+                config = get_config(self.main_page.settings_page)
+                inpaint_worker = self.inpainting.fork_for_worker()
+                candidates = [
+                    SimpleNamespace(block=blk, is_seam=is_seam)
+                    for blocks, is_seam in [(regular_blocks, False), (split_owned_blocks, True)]
+                    for blk in blocks if blk.text and blk.text.strip()
+                ]
+
+                def prepare_inpainting(items):
+                    blocks = [item.block for item in items]
+                    # This helper normally checks translation eligibility; copied
+                    # speculative blocks use a placeholder until the request finishes.
+                    for block in blocks:
+                        block.translation = "pending"
+                    # Keep model inference serial; only the network request overlaps it.
+                    mask, inpainted = self._inpaint_image_with_blocks(
+                        current_record["image"], [item.block for item in items if not item.is_seam],
+                        config=config, inpainting_handler=inpaint_worker,
+                    )
+                    seam_prepared = None
+                    seam_blocks = [item.block for item in items if item.is_seam]
+                    if seam_blocks and next_record is not None:
+                        seam_prepared = self._prepare_seam_inpaint(
+                            SimpleNamespace(
+                                top_page_index=0, bottom_page_index=1,
+                                matches=[SimpleNamespace(owner_block=blk) for blk in seam_blocks],
+                            ),
+                            [current_record, next_record],
+                            config=config, inpainting_handler=inpaint_worker,
+                        )
+                    return mask, inpainted, seam_prepared
+
+                preparation = ParallelInpainting(candidates, prepare_inpainting)
+                try:
+                    with preparation:
+                        self._run_translation_on_blocks(
+                            image=current_record["image"],
+                            blocks=ocr_blocks,
+                            source_lang=source_lang,
+                            target_lang=target_lang,
+                            image_path=current_record["path"],
+                        )
+                    if self._is_cancelled():
+                        return
+                    selected = [
+                        item for item in candidates
+                        if item.block.text and item.block.text.strip() and item.block.translation
+                        and item.block.translation.strip() and is_renderable_translation(item.block.translation)
+                    ]
+                    mask, inpainted, seam_prepared = preparation.finish(selected)
+                finally:
+                    self.inpainting.adopt_worker_cache(inpaint_worker)
 
                 progress_patch_paths = {current_record["path"]}
                 self._emit_progress(current_record["selected_index"], total_images, 4, False)
-                mask, inpainted = self._inpaint_image_with_blocks(
-                    current_record["image"], regular_blocks
-                )
                 if mask is not None and inpainted is not None:
                     regular_patches = self._extract_page_patches_from_mask(
                         mask=mask,
@@ -701,13 +746,14 @@ class FlowMixin:
                     page_accum[current_record["path"]]["patches"].extend(regular_patches)
 
                 if split_matches and next_record is not None:
-                    seam_patches = self._process_seam_job_ocr_and_inpaint(
+                    seam_patches = self._extract_prepared_seam_patches(
                         seam_job=SimpleNamespace(
                             top_page_index=0,
                             bottom_page_index=1,
                             matches=split_matches,
                         ),
                         page_records=[current_record, next_record],
+                        prepared=seam_prepared,
                     )
                     for patches in seam_patches.values():
                         for patch in patches:

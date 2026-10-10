@@ -164,10 +164,14 @@ class ChunkMixin:
         self: WebtoonBatchProcessor,
         image: np.ndarray,
         blocks: List[TextBlock],
+        *,
+        config=None,
+        inpainting_handler=None,
     ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
         if not blocks:
             return None, None
-        config = get_config(self.main_page.settings_page)
+        if config is None:
+            config = get_config(self.main_page.settings_page)
         mask_blocks: List[TextBlock] = []
         img_h, img_w = image.shape[:2]
         for block in blocks:
@@ -206,7 +210,8 @@ class ChunkMixin:
         mask = generate_mask(image, mask_blocks)
         if mask is None or not np.any(mask):
             return None, None
-        inpainted = call_inpaint_image(self.inpainting, image, mask, config, blk_list=mask_blocks)
+        handler = inpainting_handler if inpainting_handler is not None else self.inpainting
+        inpainted = call_inpaint_image(handler, image, mask, config, blk_list=mask_blocks)
         inpainted = imk.convert_scale_abs(inpainted)
         return mask, inpainted
 
@@ -447,21 +452,24 @@ class ChunkMixin:
 
         return {top_page_index: top_patches, bottom_page_index: bottom_patches}
 
-    def _process_seam_job_ocr_and_inpaint(
+    def _prepare_seam_inpaint(
         self: WebtoonBatchProcessor,
         seam_job,
         page_records: List[Dict],
-    ) -> Dict[int, List[Dict]]:
+        *,
+        config=None,
+        inpainting_handler=None,
+    ):
         top_record = page_records[seam_job.top_page_index]
         bottom_record = page_records[seam_job.bottom_page_index]
         top_image = top_record.get("image")
         bottom_image = bottom_record.get("image")
         if top_image is None or bottom_image is None:
-            return {seam_job.top_page_index: [], seam_job.bottom_page_index: []}
+            return None
 
         owner_blocks = [match.owner_block for match in seam_job.matches]
         if not owner_blocks:
-            return {seam_job.top_page_index: [], seam_job.bottom_page_index: []}
+            return None
 
         stitched = self._build_stitched_pair(top_image, bottom_image)
         crop_xyxy = self._compute_union_crop(
@@ -471,7 +479,7 @@ class ChunkMixin:
             pad_y=self.seam_crop_pad_y,
         )
         if crop_xyxy is None:
-            return {seam_job.top_page_index: [], seam_job.bottom_page_index: []}
+            return None
 
         x1, y1, x2, y2 = crop_xyxy
         seam_crop = stitched[y1:y2, x1:x2].copy()
@@ -481,11 +489,26 @@ class ChunkMixin:
         processed_local_blocks = seam_blocks_local
 
         mask, inpainted_crop = self._inpaint_image_with_blocks(
-            seam_crop, processed_local_blocks
+            seam_crop, processed_local_blocks,
+            config=config, inpainting_handler=inpainting_handler,
         )
         if mask is None or inpainted_crop is None:
-            return {seam_job.top_page_index: [], seam_job.bottom_page_index: []}
+            return None
 
+        return mask, inpainted_crop, crop_xyxy
+
+    def _process_seam_job_ocr_and_inpaint(self, seam_job, page_records):
+        prepared = self._prepare_seam_inpaint(seam_job, page_records)
+        return self._extract_prepared_seam_patches(seam_job, page_records, prepared)
+
+    def _extract_prepared_seam_patches(self, seam_job, page_records, prepared):
+        # Scene offsets belong to the batch thread, not the cleanup worker.
+        if prepared is None:
+            return {seam_job.top_page_index: [], seam_job.bottom_page_index: []}
+        mask, inpainted_crop, crop_xyxy = prepared
+        top_record = page_records[seam_job.top_page_index]
+        bottom_record = page_records[seam_job.bottom_page_index]
+        top_image, bottom_image = top_record["image"], bottom_record["image"]
         return self._extract_seam_patches_from_mask(
             mask=mask,
             inpainted_crop=inpainted_crop,

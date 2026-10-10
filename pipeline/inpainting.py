@@ -49,12 +49,34 @@ class InpaintingHandler:
         self.inpainter_cache = None
         self.cached_inpainter_key = None
 
-    def _ensure_inpainter(self):
+    def fork_for_worker(self):
+        # Snapshot settings on the batch thread; the cleanup worker never reads widgets.
         settings_page = self.main_page.settings_page
-        inpainter_key = settings_page.get_tool_selection('inpainter')
-        if self.inpainter_cache is None or self.cached_inpainter_key != inpainter_key:
+        key = settings_page.get_tool_selection('inpainter')
+        backend = get_inpainter_backend(key)
+        device = resolve_device(settings_page.is_gpu_enabled(), backend)
+        worker = InpaintingHandler(None)
+        worker._worker_inpainter_spec = (key, backend, device)
+        if self.cached_inpainter_key == key:
+            worker.inpainter_cache = self.inpainter_cache
+            worker.cached_inpainter_key = key
+        return worker
+
+    def adopt_worker_cache(self, worker):
+        # Called only after its executor has joined, including failed/cancelled pages.
+        if worker.inpainter_cache is not None:
+            self.inpainter_cache = worker.inpainter_cache
+            self.cached_inpainter_key = worker.cached_inpainter_key
+
+    def _ensure_inpainter(self):
+        if self.main_page is None:
+            inpainter_key, backend, device = self._worker_inpainter_spec
+        else:
+            settings_page = self.main_page.settings_page
+            inpainter_key = settings_page.get_tool_selection('inpainter')
             backend = get_inpainter_backend(inpainter_key)
             device = resolve_device(settings_page.is_gpu_enabled(), backend)
+        if self.inpainter_cache is None or self.cached_inpainter_key != inpainter_key:
             InpainterClass = inpaint_map[inpainter_key]
             logger.info("pre-inpaint: initializing inpainter '%s' on device %s", inpainter_key, device)
             t0 = time.time()

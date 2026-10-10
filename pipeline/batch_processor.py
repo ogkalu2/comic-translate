@@ -31,6 +31,7 @@ from .cache_manager import CacheManager
 from .block_detection import BlockDetectionHandler
 from .inpainting import InpaintingHandler, call_inpaint_image
 from .ocr_handler import OCRHandler
+from .parallel_inpainting import ParallelInpainting
 
 if TYPE_CHECKING:
     from controller import ComicTranslate
@@ -215,10 +216,24 @@ class BatchProcessor:
                 image, source_lang, target_lang, translator_key, extra_context
             )
             
+            config = get_config(settings_page)
+            inpaint_worker = self.inpainting.fork_for_worker()
+            candidates = [blk for blk in blk_list if blk.text and blk.text.strip()]
+
+            def prepare_inpainting(blocks):
+                mask = generate_mask(image, blocks)
+                cleaned = call_inpaint_image(inpaint_worker, image, mask, config, blk_list=blocks)
+                return mask, imk.convert_scale_abs(cleaned)
+
+            preparation = ParallelInpainting(candidates, prepare_inpainting)
             try:
-                translator.translate(blk_list, image, extra_context)
-                # Cache the translation results for potential future use
-                self.cache_manager._cache_translation_results(translation_cache_key, blk_list)
+                try:
+                    with preparation:
+                        translator.translate(blk_list, image, extra_context)
+                        # Cache results on the original batch thread.
+                        self.cache_manager._cache_translation_results(translation_cache_key, blk_list)
+                finally:
+                    self.inpainting.adopt_worker_cache(inpaint_worker)
             except InsufficientCreditsException:
                 raise
             except Exception as e:
@@ -305,8 +320,7 @@ class BatchProcessor:
             if self._is_cancelled():
                 return
 
-            # Clean Image of text
-            config = get_config(settings_page)
+            # Keep the translation-dependent block selection unchanged.
             
             # Filter blocks to only inpaint if both OCR text and Translation are non-empty
             # and the translation will actually be rendered (single-character translations
@@ -317,18 +331,14 @@ class BatchProcessor:
                 and is_renderable_translation(blk.translation)
             ]
             
-            logger.info("pre-inpaint: generating mask (inpaint_blk_list=%d blocks out of %d)", len(inpaint_blk_list), len(blk_list))
-            t0 = time.time()
-            mask = generate_mask(image, inpaint_blk_list)
-            t1 = time.time()
-            logger.info("pre-inpaint: mask generated in %.2fs (mask shape=%s)", t1 - t0, getattr(mask, 'shape', None))
-
             self.emit_progress(index, total_images, 7, 10, False)
             if self._is_cancelled():
                 return
 
-            inpaint_input_img = call_inpaint_image(self.inpainting, image, mask, config, blk_list=inpaint_blk_list)
-            inpaint_input_img = imk.convert_scale_abs(inpaint_input_img)
+            try:
+                mask, inpaint_input_img = preparation.finish(inpaint_blk_list)
+            finally:
+                self.inpainting.adopt_worker_cache(inpaint_worker)
 
             # Saving cleaned image
             patches = self.inpainting.get_inpainted_patches(mask, inpaint_input_img)
