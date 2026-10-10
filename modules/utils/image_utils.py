@@ -367,6 +367,7 @@ def _select_text_like_components(
     num_labels, labels, stats, _centroids = imk.connected_components_with_stats(
         binary,
         connectivity=4,
+        compute_centroids=False,
     )
     if num_labels <= 1:
         return np.zeros(crop_mask.shape[:2], dtype=np.uint8)

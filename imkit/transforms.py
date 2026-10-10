@@ -47,7 +47,7 @@ def lut(array: np.ndarray, lookup_table: np.ndarray) -> np.ndarray:
     Args:
         array: Input array
         lookup_table: Lookup table for transformation
-        
+
     Returns:
         Transformed array
     """
@@ -61,7 +61,7 @@ def merge_channels(channels: list) -> np.ndarray:
     
     Args:
         channels: List of single-channel arrays
-        
+
     Returns:
         Multi-channel array
     """
@@ -129,18 +129,18 @@ def min_area_rect(points, assume_hull=False):
     if m == 2:
         (x0, y0), (x1, y1) = hull
         dx, dy = x1 - x0, y1 - y0
-        
+
         # For degenerate case, match cv2's exact behavior
         edge_len = np.hypot(dx, dy)
         cx, cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
-        
+
         # cv2 puts the line length in width, zero in height for degenerate cases
         width = edge_len
         height = 0.0
-        
+
         # cv2 uses the line angle directly for degenerate cases (not perpendicular)
         angle = np.degrees(np.arctan2(dy, dx))
-        
+
         # cv2 applies specific angle transformations for degenerate cases
         if abs(dx) < 1e-10:  # vertical line
             angle = -90.0 if dy > 0 else 90.0
@@ -229,7 +229,7 @@ def min_area_rect(points, assume_hull=False):
         width = dim_along_ux
         height = dim_along_uy
         angle = angle_ux
-        
+
         # If angle is negative, add 90 and swap dimensions
         if angle < 0:
             angle += 90.0
@@ -250,7 +250,7 @@ def box_points(rect: tuple) -> np.ndarray:
     
     Args:
         rect: A tuple containing the center, size, and angle of the rectangle.
-        
+
     Returns:
         A NumPy array of shape (4, 2) with the 4 corner points.
     """
@@ -347,7 +347,7 @@ def connected_components(image: np.ndarray, connectivity: int = 4) -> tuple:
     Args:
         image: Input binary image. Will be converted to boolean.
         connectivity: Connectivity (4 or 8)
-        
+
     Returns:
         num_labels, labels matching cv2.connectedComponents format.
     """
@@ -364,14 +364,16 @@ def connected_components(image: np.ndarray, connectivity: int = 4) -> tuple:
     return num_labels+1, labeled
 
 
-def connected_components_with_stats(image: np.ndarray, connectivity: int = 4) -> tuple:
+def connected_components_with_stats(image: np.ndarray, connectivity: int = 4, *, compute_centroids: bool = True) -> tuple:
     """
     Connected components with statistics using a vectorized mahotas implementation.
+    Set compute_centroids=False when only labels and boxes are needed;
+    the final return value is then None. The default preserves centroid output.
     
     Args:
         image: Input binary image. Will be converted to boolean.
         connectivity: Connectivity (4 or 8)
-        
+
     Returns:
         Tuple of (num_labels, labels, stats, centroids) matching cv2.connectedComponentsWithStats format.
     """
@@ -389,7 +391,7 @@ def connected_components_with_stats(image: np.ndarray, connectivity: int = 4) ->
     if num_labels == 0:
         # Background only
         stats = np.array([[0, 0, image.shape[1], image.shape[0], image.size]], dtype=np.int32)
-        centroids = np.array([[ (image.shape[1]-1)/2.0, (image.shape[0]-1)/2.0 ]], dtype=np.float64)
+        centroids = np.array([[ (image.shape[1]-1)/2.0, (image.shape[0]-1)/2.0 ]], dtype=np.float64) if compute_centroids else None
         return 1, labeled, stats, centroids
 
     # 3. Calculate statistics for all labels at once (including background label 0)
@@ -403,22 +405,25 @@ def connected_components_with_stats(image: np.ndarray, connectivity: int = 4) ->
     # bboxes is in the format [ymin, ymax, xmin, xmax] for each label
     bboxes = mh.labeled.bbox(labeled)
     
-    # Calculate Centroids
-    # Create arrays where each pixel value is its own y or x coordinate
-    h, w = labeled.shape
-    yy, xx = np.indices((h, w), dtype=np.int64)
-    
-    # Sum the y and x coordinates for each label
-    sums_y = mh.labeled.labeled_sum(yy, labeled)
-    sums_x = mh.labeled.labeled_sum(xx, labeled)
-    
-    # Calculate centroids by dividing sums by the area.
-    # Use np.divide to handle division by zero for any potential empty labels,
-    # though mh.label should not produce them.
-    # The OpenCV format is (x, y)
-    cen_x = np.divide(sums_x, sizes, out=np.zeros_like(sums_x, dtype=float), where=sizes!=0)
-    cen_y = np.divide(sums_y, sizes, out=np.zeros_like(sums_y, dtype=float), where=sizes!=0)
-    centroids = np.stack([cen_x, cen_y], axis=1)
+    # Mask consumers need labels and boxes, not full-image coordinate grids.
+    centroids = None
+    if compute_centroids:
+        # Calculate Centroids
+        # Create arrays where each pixel value is its own y or x coordinate
+        h, w = labeled.shape
+        yy, xx = np.indices((h, w), dtype=np.int64)
+
+        # Sum the y and x coordinates for each label
+        sums_y = mh.labeled.labeled_sum(yy, labeled)
+        sums_x = mh.labeled.labeled_sum(xx, labeled)
+
+        # Calculate centroids by dividing sums by the area.
+        # Use np.divide to handle division by zero for any potential empty labels,
+        # though mh.label should not produce them.
+        # The OpenCV format is (x, y)
+        cen_x = np.divide(sums_x, sizes, out=np.zeros_like(sums_x, dtype=float), where=sizes!=0)
+        cen_y = np.divide(sums_y, sizes, out=np.zeros_like(sums_y, dtype=float), where=sizes!=0)
+        centroids = np.stack([cen_x, cen_y], axis=1)
 
     # 4. Assemble the 'stats' array to match the OpenCV format
     # Format: [CC_STAT_LEFT, CC_STAT_TOP, CC_STAT_WIDTH, CC_STAT_HEIGHT, CC_STAT_AREA]
@@ -452,7 +457,7 @@ def line(
         pt2: Second point (x, y)
         color: Line color
         thickness: Line thickness
-        
+
     Returns:
         Image with line drawn
     """
@@ -477,7 +482,7 @@ def convert_scale_abs(
         array: Input array
         alpha: Scale factor (default 1.0)
         beta: Offset value (default 0.0)
-        
+
     Returns:
         Scaled and converted array as uint8
     """
@@ -506,7 +511,7 @@ def threshold(
         thresh: Threshold value
         maxval: Maximum value to use with thresholding type
         thresh_type: Thresholding type (0 = binary)
-        
+
     Returns:
         Tuple of (threshold_value, thresholded_array)
     """
@@ -525,7 +530,7 @@ def otsu_threshold(array: np.ndarray) -> tuple[float, np.ndarray]:
     
     Args:
         array: Input grayscale array
-        
+
     Returns:
         Tuple of (threshold_value, thresholded_array)
     """

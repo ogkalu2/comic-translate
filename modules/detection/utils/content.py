@@ -183,8 +183,8 @@ def detect_content_in_bbox(
         binary_white_text = (gray == gray.max()).astype(np.uint8)
     
     # Convert boolean to uint8 for connectedComponentsWithStats
-    _, _, stats_white, _ = imk.connected_components_with_stats(binary_white_text, connectivity=8)
-    _, _, stats_black, _ = imk.connected_components_with_stats(binary_black_text, connectivity=8)
+    _, _, stats_white, _ = imk.connected_components_with_stats(binary_white_text, connectivity=8, compute_centroids=False)
+    _, _, stats_black, _ = imk.connected_components_with_stats(binary_black_text, connectivity=8, compute_centroids=False)
 
     image_shape = image.shape[:2]
 
@@ -235,7 +235,7 @@ def _mask_from_component_stats(
     small_component_min_area: int = 4,
     small_component_max_span: int = 6,
 ) -> np.ndarray:
-    num_labels, labels, stats, _ = imk.connected_components_with_stats(binary_mask, connectivity=8)
+    num_labels, labels, stats, _ = imk.connected_components_with_stats(binary_mask, connectivity=8, compute_centroids=False)
     if num_labels <= 1:
         return np.zeros(binary_mask.shape[:2], dtype=np.uint8)
 

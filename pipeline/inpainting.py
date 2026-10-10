@@ -638,9 +638,12 @@ class InpaintingHandler:
                     crop_mask,
                     prepared_masks,
                 )
-                background_is_uniform, uniformity_reason = self._is_fast_fill_bubble_background_uniform(
-                    image, block, bounds, uniformity_mask, bubble_mask=bubble_mask
-                )
+                # Both gates use the same source pixels and bubble interior.
+                # A different routing mask still needs its independent check.
+                if not np.array_equal(uniformity_mask, crop_mask):
+                    background_is_uniform, uniformity_reason = self._is_fast_fill_bubble_background_uniform(
+                        image, block, bounds, uniformity_mask, bubble_mask=bubble_mask
+                    )
             if not background_is_uniform:
                 logger.info("Inpaint fast-fill: block[%d] routed to NN (%s)", idx, uniformity_reason)
                 continue
@@ -828,6 +831,7 @@ class InpaintingHandler:
         num_labels, labels, stats, _centroids = imk.connected_components_with_stats(
             binary,
             connectivity=8,
+            compute_centroids=False,
         )
         if num_labels <= 1:
             return mask, 0
@@ -849,6 +853,7 @@ class InpaintingHandler:
         num_labels, _labels, stats, _centroids = imk.connected_components_with_stats(
             binary,
             connectivity=8,
+            compute_centroids=False,
         )
         if num_labels <= 1:
             return 0, 0, None

@@ -17,9 +17,11 @@ MORPH_BLACKHAT = 'blackhat'
 
 
 def _repeated_rect(mask: np.ndarray, se: np.ndarray, iterations: int, operation):
-    # Repeated odd rectangular windows have one equivalent larger window.
+    # Odd rectangular windows separate into axes; repeated windows collapse.
     # Separating its axes avoids work proportional to the rectangle's area.
-    if (iterations > 1 and mask.dtype in (np.dtype("uint8"), np.dtype("bool"))
+    # Keep single byte passes native: Mahotas applies grayscale offsets.
+    if ((iterations > 1 and mask.dtype in (np.dtype("uint8"), np.dtype("bool"))
+            or iterations == 1 and mask.dtype == np.dtype("bool"))
             and se.ndim == 2 and all(size % 2 for size in se.shape) and np.all(se)):
         height, width = (1 + iterations * (size - 1) for size in se.shape)
         out = mask.copy()
@@ -65,8 +67,12 @@ def morphology_ex(image: np.ndarray, op: str, kernel: np.ndarray) -> np.ndarray:
     Bc = kernel.astype(bool)
 
     if op == MORPH_OPEN:  # cv2.MORPH_OPEN
+        if image.dtype == np.bool_:
+            return _repeated_rect(_repeated_rect(image, Bc, 1, mh.erode), Bc, 1, mh.dilate)
         return mh.open(image, Bc)
     elif op == MORPH_CLOSE:  # cv2.MORPH_CLOSE
+        if image.dtype == np.bool_:
+            return _repeated_rect(_repeated_rect(image, Bc, 1, mh.dilate), Bc, 1, mh.erode)
         return mh.close(image, Bc)
     elif op == MORPH_GRADIENT:  # cv2.MORPH_GRADIENT
         return mh.dilate(image, Bc) - mh.erode(image, Bc)
