@@ -2,6 +2,7 @@ import numpy as np
 import base64
 import imkit as imk
 from imkit.components import labels_in
+from .bubble_segmentation import segment_bubble, BubbleSegmentation
 from PySide6.QtGui import QColor
 from typing import Any
 
@@ -15,6 +16,26 @@ class PreparedBlockMasks:
     def __init__(self, image: np.ndarray):
         self.image = image
         self.entries = {}
+        self.bubble_segments = {}
+        self.bubble_segment_bytes = 0
+
+    def bubble_segmentation(self, image, block):
+        if image is not self.image:
+            return segment_bubble(image, block.bubble_xyxy, block.xyxy)
+        key = id(block)
+        geometry = self._geometry(block)
+        cached = self.bubble_segments.get(key)
+        if cached is not None and cached[0] is block and cached[1] == geometry:
+            return cached[2]
+        if cached is not None:
+            self.bubble_segment_bytes -= cached[3]
+            del self.bubble_segments[key]
+        result = segment_bubble(image, block.bubble_xyxy, block.xyxy)
+        size = 128 + (0 if result.mask is None else result.mask.nbytes)
+        if self.bubble_segment_bytes + size <= 16 * 1024 * 1024:
+            self.bubble_segments[key] = (block, geometry, result, size)
+            self.bubble_segment_bytes += size
+        return result
 
     @staticmethod
     def _geometry(block):
@@ -45,6 +66,7 @@ def build_bubble_clip_mask(
     inset: int,
     image: np.ndarray | None = None,
     seed_bbox: tuple[int, int, int, int] | None = None,
+    segmentation: BubbleSegmentation | None = None,
 ) -> np.ndarray | None:
     if bubble_xyxy is None or len(bubble_xyxy) < 4:
         return None
@@ -60,153 +82,69 @@ def build_bubble_clip_mask(
 
     height, width = mask_shape[:2]
     
-    use_fallback = True
-    
     if image is not None:
         try:
-            # Let's perform bubble segmentation!
-            H, W = image.shape[:2]
-            
-            # Crop bubble region with a safety margin to avoid boundary effects
-            margin = 5
-            crop_y1 = max(0, by1 - margin)
-            crop_y2 = min(H, by2 + margin)
-            crop_x1 = max(0, bx1 - margin)
-            crop_x2 = min(W, bx2 + margin)
-            
-            bubble_crop = image[crop_y1:crop_y2, crop_x1:crop_x2]
-            
-            # Convert to grayscale
-            if bubble_crop.ndim == 3:
-                gray = (0.299 * bubble_crop[..., 2] + 0.587 * bubble_crop[..., 1] + 0.114 * bubble_crop[..., 0]).astype(np.uint8)
-            else:
-                gray = bubble_crop.copy()
-                
-            # Define seed region relative to crop
-            if seed_bbox is not None:
-                sx1, sy1, sx2, sy2 = [int(v) for v in seed_bbox[:4]]
-            else:
-                # Fallback seed to center of bubble
-                sx1 = (bx1 + bx2) // 2 - 5
-                sx2 = (bx1 + bx2) // 2 + 5
-                sy1 = (by1 + by2) // 2 - 5
-                sy2 = (by1 + by2) // 2 + 5
-                
-            seed_y1_rel = max(0, sy1 - crop_y1)
-            seed_y2_rel = min(crop_y2 - crop_y1, sy2 - crop_y1)
-            seed_x1_rel = max(0, sx1 - crop_x1)
-            seed_x2_rel = min(crop_x2 - crop_x1, sx2 - crop_x1)
-            
-            seed_region = gray[seed_y1_rel:seed_y2_rel, seed_x1_rel:seed_x2_rel]
-            
-            if seed_region.size > 0:
-                # Find the dominant background color inside the seed area
-                hist, bin_edges = np.histogram(seed_region, bins=16, range=(0, 256))
-                max_bin = np.argmax(hist)
-                bg_val = (bin_edges[max_bin] + bin_edges[max_bin+1]) / 2.0
-                
-                tolerance = 20
-                bg_mask = np.abs(gray - bg_val) <= tolerance
-                
-                num_labels, labeled = imk.connected_components(bg_mask, connectivity=4)
-                
-                # Find all labels that appear in the seed_bbox
-                seed_pixels_mask = bg_mask[seed_y1_rel:seed_y2_rel, seed_x1_rel:seed_x2_rel]
-                seed_labels = labeled[seed_y1_rel:seed_y2_rel, seed_x1_rel:seed_x2_rel][seed_pixels_mask]
-                unique_labels = np.unique(seed_labels)
-                unique_labels = unique_labels[unique_labels > 0]
-                
-                if unique_labels.size > 0:
-                    bubble_mask = labels_in(labeled, unique_labels, num_labels)
-                    
-                    # The bubble box inside the crop is at:
-                    b_y1_rel = by1 - crop_y1
-                    b_y2_rel = by2 - crop_y1
-                    b_x1_rel = bx1 - crop_x1
-                    b_x2_rel = bx2 - crop_x1
-                    
-                    # Extract border pixels of the segmented bubble mask to check touch ratio
-                    border_mask_pixels = []
-                    if 0 <= b_y1_rel < bubble_mask.shape[0]:
-                        border_mask_pixels.extend(bubble_mask[b_y1_rel, max(0, b_x1_rel):min(bubble_mask.shape[1], b_x2_rel)])
-                    if 0 <= b_y2_rel - 1 < bubble_mask.shape[0]:
-                        border_mask_pixels.extend(bubble_mask[b_y2_rel - 1, max(0, b_x1_rel):min(bubble_mask.shape[1], b_x2_rel)])
-                    if 0 <= b_x1_rel < bubble_mask.shape[1]:
-                        border_mask_pixels.extend(bubble_mask[max(0, b_y1_rel):min(bubble_mask.shape[0], b_y2_rel), b_x1_rel])
-                    if 0 <= b_x2_rel - 1 < bubble_mask.shape[1]:
-                        border_mask_pixels.extend(bubble_mask[max(0, b_y1_rel):min(bubble_mask.shape[0], b_y2_rel), b_x2_rel - 1])
-                        
-                    border_mask_pixels = np.array(border_mask_pixels)
-                    if border_mask_pixels.size > 0:
-                        touch_ratio = np.mean(border_mask_pixels)
-                    else:
-                        touch_ratio = 0.0
-                        
-                    # If the segmented mask touches more than 50% of the bubble border,
-                    # it means it leaked to the outside (no outline/boundary contained it).
-                    if touch_ratio < 0.5:
-                        use_fallback = False
-                        
-                    if not use_fallback:
-                        # Fill holes to include text and ink inside the bubble
-                        bubble_mask = imk.close_holes(bubble_mask)
-                        
-                        # Apply inset by eroding the mask. For the segmented path, we cap the
-                        # inset to 2 pixels to keep the mask close to the outline without touching it.
-                        seg_inset = min(2, inset)
-                        if seg_inset > 0:
-                            struct_elem = imk.get_structuring_element(imk.MORPH_CROSS, (3, 3))
-                            bubble_mask = imk.erode(bubble_mask.astype(np.uint8) * 255, struct_elem, iterations=seg_inset) > 0
-                            
-                        # Now map back to the coordinate space of bounds
-                        final_clip = np.zeros(mask_shape, dtype=bool)
-                        
-                        # Calculate overlap between bounds and crop
-                        overlap_y1 = max(y1, crop_y1)
-                        overlap_y2 = min(y2, crop_y2)
-                        overlap_x1 = max(x1, crop_x1)
-                        overlap_x2 = min(x2, crop_x2)
-                        
-                        if overlap_y2 > overlap_y1 and overlap_x2 > overlap_x1:
-                            # slice in final_clip
-                            f_y1 = overlap_y1 - y1
-                            f_y2 = overlap_y2 - y1
-                            f_x1 = overlap_x1 - x1
-                            f_x2 = overlap_x2 - x1
-                            
-                            # slice in bubble_mask
-                            b_y1 = overlap_y1 - crop_y1
-                            b_y2 = overlap_y2 - crop_y1
-                            b_x1 = overlap_x1 - crop_x1
-                            b_x2 = overlap_x2 - crop_x1
-                            
-                            final_clip[f_y1:f_y2, f_x1:f_x2] = bubble_mask[b_y1:b_y2, b_x1:b_x2]
+            prepared = segment_bubble(image, bubble_xyxy, seed_bbox) if segmentation is None else segmentation
+            if prepared.mask is not None:
+                bubble_mask = prepared.mask
+                crop_x1, crop_y1, crop_x2, crop_y2 = prepared.bounds
+                sx1, sy1, sx2, sy2 = prepared.seed
+                # Apply inset by eroding the mask. For the segmented path, we cap the
+                # inset to 2 pixels to keep the mask close to the outline without touching it.
+                seg_inset = min(2, inset)
+                if seg_inset > 0:
+                    struct_elem = imk.get_structuring_element(imk.MORPH_CROSS, (3, 3))
+                    bubble_mask = imk.erode(bubble_mask.astype(np.uint8) * 255, struct_elem, iterations=seg_inset) > 0
 
-                        cy_grid2, cx_grid2 = np.ogrid[:height, :width]
-                        ellipse_cx2 = (bx1_rel + bx2_rel) / 2.0
-                        ellipse_cy2 = (by1_rel + by2_rel) / 2.0
-                        rx2 = max(1.0, (bx2_rel - bx1_rel) / 2.0)
-                        ry2 = max(1.0, (by2_rel - by1_rel) / 2.0)
-                        ellipse_clip = (((cx_grid2 - ellipse_cx2) / rx2) ** 2 + ((cy_grid2 - ellipse_cy2) / ry2) ** 2) <= 1.0
+                # Now map back to the coordinate space of bounds
+                final_clip = np.zeros(mask_shape, dtype=bool)
 
-                        # A translucent bubble can contain several disconnected
-                        # tonal regions, so flood-filling from the text seed may
-                        # cover only part of its interior. Recover the inset
-                        # ellipse only around the detected text. Keeping this
-                        # fallback inside the text envelope preserves the strict
-                        # bubble-outline containment introduced in 92c9825.
-                        if seed_bbox is not None:
-                            seed_padding = 2
-                            seed_x1 = max(0, sx1 - seed_padding - x1)
-                            seed_y1 = max(0, sy1 - seed_padding - y1)
-                            seed_x2 = min(width, sx2 + seed_padding - x1)
-                            seed_y2 = min(height, sy2 + seed_padding - y1)
-                            seed_envelope = np.zeros(mask_shape, dtype=bool)
-                            if seed_x2 > seed_x1 and seed_y2 > seed_y1:
-                                seed_envelope[seed_y1:seed_y2, seed_x1:seed_x2] = True
-                                return final_clip | (ellipse_clip & seed_envelope)
+                # Calculate overlap between bounds and crop
+                overlap_y1 = max(y1, crop_y1)
+                overlap_y2 = min(y2, crop_y2)
+                overlap_x1 = max(x1, crop_x1)
+                overlap_x2 = min(x2, crop_x2)
 
-                        return final_clip
+                if overlap_y2 > overlap_y1 and overlap_x2 > overlap_x1:
+                    # slice in final_clip
+                    f_y1 = overlap_y1 - y1
+                    f_y2 = overlap_y2 - y1
+                    f_x1 = overlap_x1 - x1
+                    f_x2 = overlap_x2 - x1
+
+                    # slice in bubble_mask
+                    b_y1 = overlap_y1 - crop_y1
+                    b_y2 = overlap_y2 - crop_y1
+                    b_x1 = overlap_x1 - crop_x1
+                    b_x2 = overlap_x2 - crop_x1
+
+                    final_clip[f_y1:f_y2, f_x1:f_x2] = bubble_mask[b_y1:b_y2, b_x1:b_x2]
+
+                cy_grid2, cx_grid2 = np.ogrid[:height, :width]
+                ellipse_cx2 = (bx1_rel + bx2_rel) / 2.0
+                ellipse_cy2 = (by1_rel + by2_rel) / 2.0
+                rx2 = max(1.0, (bx2_rel - bx1_rel) / 2.0)
+                ry2 = max(1.0, (by2_rel - by1_rel) / 2.0)
+                ellipse_clip = (((cx_grid2 - ellipse_cx2) / rx2) ** 2 + ((cy_grid2 - ellipse_cy2) / ry2) ** 2) <= 1.0
+
+                # A translucent bubble can contain several disconnected
+                # tonal regions, so flood-filling from the text seed may
+                # cover only part of its interior. Recover the inset
+                # ellipse only around the detected text. Keeping this
+                # fallback inside the text envelope preserves the strict
+                # bubble-outline containment introduced in 92c9825.
+                if seed_bbox is not None:
+                    seed_padding = 2
+                    seed_x1 = max(0, sx1 - seed_padding - x1)
+                    seed_y1 = max(0, sy1 - seed_padding - y1)
+                    seed_x2 = min(width, sx2 + seed_padding - x1)
+                    seed_y2 = min(height, sy2 + seed_padding - y1)
+                    seed_envelope = np.zeros(mask_shape, dtype=bool)
+                    if seed_x2 > seed_x1 and seed_y2 > seed_y1:
+                        seed_envelope[seed_y1:seed_y2, seed_x1:seed_x2] = True
+                        return final_clip | (ellipse_clip & seed_envelope)
+
+                return final_clip
         except Exception as e:
             # Fall back to ellipse on any error
             pass
@@ -251,6 +189,7 @@ def clip_mask_components_to_bubble(
     dilate_kernel_size: int = 0,
     dilate_iterations: int = 1,
     bubble_clip: np.ndarray | None = None,
+    segmentation: BubbleSegmentation | None = None,
 ) -> np.ndarray:
     """
     Clips a mask to a speech bubble by filtering connected components.
@@ -269,6 +208,7 @@ def clip_mask_components_to_bubble(
             inset=inset,
             image=image,
             seed_bbox=seed_bbox,
+            segmentation=segmentation,
         )
     if bubble_clip is None:
         if dilate_kernel_size > 0:
@@ -473,6 +413,7 @@ def build_block_mask_data(
     default_padding: int = 5,
     require_text_or_translation: bool = True,
     clip_to_bubble: bool = False,
+    prepared_masks: PreparedBlockMasks | None = None,
 ) -> tuple[np.ndarray | None, tuple[int, int, int, int] | None]:
     from modules.detection.utils.content import detect_content_mask_in_bbox
 
@@ -515,6 +456,7 @@ def build_block_mask_data(
             seed_bbox=blk.xyxy,
             dilate_kernel_size=kernel_size,
             dilate_iterations=dilate_iterations,
+            segmentation=None if prepared_masks is None else prepared_masks.bubble_segmentation(img, blk),
         )
     else:
         dil_kernel = np.ones((kernel_size, kernel_size), np.uint8)
@@ -561,6 +503,7 @@ def collect_block_mask_data(
             default_padding=default_padding,
             require_text_or_translation=require_text_or_translation,
             clip_to_bubble=clip_to_bubble,
+            prepared_masks=prepared_masks,
         )
         if prepared_masks is not None and clip_to_bubble and (not require_text_or_translation or blk.text or blk.translation):
             prepared_masks.store(img, blk, default_padding, crop_mask, bounds)

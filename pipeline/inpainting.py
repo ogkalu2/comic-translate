@@ -447,12 +447,13 @@ class InpaintingHandler:
     def _get_fast_fill_bubble_mask(self, image, block, bounds):
         return self._get_fast_fill_bubble_masks(image, block, bounds)[1]
 
-    def _get_fast_fill_bubble_masks(self, image, block, bounds):
+    def _get_fast_fill_bubble_masks(self, image, block, bounds, prepared_masks=None):
         x1, y1, x2, y2 = bounds
         crop = image[y1:y2, x1:x2]
         approximate = build_bubble_clip_mask(
             crop.shape[:2], bounds, block.bubble_xyxy,
             inset=FAST_FILL_BUBBLE_INSET, image=image, seed_bbox=block.xyxy,
+            segmentation=None if prepared_masks is None else prepared_masks.bubble_segmentation(image, block),
         )
         return approximate, None if approximate is None else refine_closed_bubble_interior(crop, approximate)
 
@@ -633,7 +634,10 @@ class InpaintingHandler:
             if not np.any(residual_crop):
                 continue
             crop_mask = np.where(residual_crop > 0, 255, 0).astype(np.uint8)
-            bubble_clip, bubble_mask = self._get_fast_fill_bubble_masks(image, block, bounds)
+            if prepared_masks is None:
+                bubble_clip, bubble_mask = self._get_fast_fill_bubble_masks(image, block, bounds)
+            else:
+                bubble_clip, bubble_mask = self._get_fast_fill_bubble_masks(image, block, bounds, prepared_masks)
             uniformity_data = None if bubble_mask is None else self._prepare_uniformity(bubble_mask)
             background_is_uniform, uniformity_reason = self._is_fast_fill_bubble_background_uniform(
                 image, block, bounds, crop_mask, bubble_mask=bubble_mask, uniformity_data=uniformity_data
