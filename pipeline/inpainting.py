@@ -823,7 +823,7 @@ class InpaintingHandler:
             return residual_binary > 0
 
         near_mask = imk.dilate(
-            masked_region.astype(np.uint8),
+            masked_region > 0,
             np.ones((17, 17), np.uint8),
             iterations=1,
         ) > 0

@@ -59,6 +59,17 @@ class MaskCpuOptimizationTests(unittest.TestCase):
             np.testing.assert_array_equal(imk.morphology_ex(mask, imk.MORPH_CLOSE, kernel), mh.close(mask, kernel))
             np.testing.assert_array_equal(imk.dilate(mask, kernel), (mh.dilate(mask, kernel) > 0).astype(np.uint8) * 255)
 
+    def test_binary_byte_dilation_matches_boolean_separable_path(self):
+        rng = np.random.default_rng(728)
+        for shape in ((1,1),(1,19),(19,1),(13,23),(83,91)):
+            for mask in (np.zeros(shape,bool),np.ones(shape,bool),rng.random(shape)<.3):
+                for size in (3,5,9,17):
+                    for iterations in (1,2,3):
+                        kernel=np.ones((size,size),np.uint8)
+                        expected=imk.dilate(mask.astype(np.uint8),kernel,iterations)>0
+                        actual=imk.dilate(mask,kernel,iterations)>0
+                        np.testing.assert_array_equal(actual,expected)
+
     def test_other_morphology_operations_keep_values_and_errors(self):
         kernel = np.ones((3, 3), bool)
         for dtype in (np.bool_, np.uint8):
