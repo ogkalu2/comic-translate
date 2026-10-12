@@ -3,6 +3,7 @@
 from __future__ import annotations
 import numpy as np
 import mahotas as mh
+from .components import label_binary
 from PIL import Image, ImageDraw, ImageFilter
 from typing import Optional, Sequence, Union
 from .utils import ensure_uint8
@@ -359,7 +360,7 @@ def connected_components(image: np.ndarray, connectivity: int = 4) -> tuple:
 
     # 2. Perform the labeling
     # mh.label returns the labeled image and the number of objects (excluding background)
-    labeled, num_labels = mh.label(image > 0, Bc=Bc)
+    labeled, num_labels = label_binary(image, connectivity, Bc)
 
     return num_labels+1, labeled
 
@@ -385,7 +386,7 @@ def connected_components_with_stats(image: np.ndarray, connectivity: int = 4, *,
 
     # 2. Perform the labeling
     # mh.label returns the labeled image and the number of objects (excluding background)
-    labeled, num_labels = mh.label(image > 0, Bc=Bc)
+    labeled, num_labels = label_binary(image, connectivity, Bc)
     
     # If there are no objects, return early with the correct empty format
     if num_labels == 0:

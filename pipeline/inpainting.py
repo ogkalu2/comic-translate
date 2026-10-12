@@ -2,6 +2,7 @@ import numpy as np
 import time
 import logging
 import inspect
+from imkit.components import labels_in
 import imkit as imk
 
 from PySide6.QtCore import Qt, QRectF
@@ -455,6 +456,11 @@ class InpaintingHandler:
         )
         return approximate, None if approximate is None else refine_closed_bubble_interior(crop, approximate)
 
+    @staticmethod
+    def _prepare_uniformity(bubble_mask):
+        return (imk.erode(bubble_mask, np.ones((3, 3), np.uint8), iterations=3) > 0,
+                int(np.count_nonzero(bubble_mask)))
+
     def _is_fast_fill_bubble_background_uniform(
         self,
         image: np.ndarray,
@@ -462,6 +468,7 @@ class InpaintingHandler:
         bounds: tuple[int, int, int, int],
         crop_mask: np.ndarray,
         bubble_mask: np.ndarray | None = None,
+        uniformity_data=None,
     ) -> tuple[bool, str]:
         """Reject flat fills when the bubble preserves visible underlying artwork."""
         x1, y1, x2, y2 = bounds
@@ -482,7 +489,9 @@ class InpaintingHandler:
             np.ones((5, 5), np.uint8),
             iterations=2,
         ) > 0
-        sample_interior = imk.erode(bubble_mask, np.ones((3, 3), np.uint8), iterations=3) > 0
+        if uniformity_data is None:
+            uniformity_data = self._prepare_uniformity(bubble_mask)
+        sample_interior, bubble_count = uniformity_data
         sample_region = sample_interior & ~mask_halo
         sample_count = int(np.count_nonzero(sample_region))
         if sample_count < 64:
@@ -500,8 +509,7 @@ class InpaintingHandler:
         if uniform_coverage < FAST_FILL_MIN_UNIFORM_COVERAGE:
             return False, f"bubble-background-nonuniform:coverage={uniform_coverage:.3f}"
 
-        bubble_ys, bubble_xs = np.nonzero(bubble_mask)
-        if bubble_ys.size and bubble_xs.size:
+        if bubble_count:
             # Keep grid anchors stable when the recovered contour is inset.
             bx1, by1, bx2, by2 = block.bubble_xyxy
             bubble_y1, bubble_y2 = max(0, int(by1) - y1), min(crop.shape[0], int(by2) - y1)
@@ -543,7 +551,6 @@ class InpaintingHandler:
         # Normal thin glyph masks stay below this coverage gate, so dark text in
         # an otherwise opaque bubble does not create a false translucency signal.
         masked_bubble = bubble_mask & (binary_mask > 0)
-        bubble_count = int(np.count_nonzero(bubble_mask))
         masked_count = int(np.count_nonzero(masked_bubble))
         masked_coverage = masked_count / float(max(1, bubble_count))
         if masked_count >= 64 and masked_coverage >= 0.20:
@@ -627,8 +634,9 @@ class InpaintingHandler:
                 continue
             crop_mask = np.where(residual_crop > 0, 255, 0).astype(np.uint8)
             bubble_clip, bubble_mask = self._get_fast_fill_bubble_masks(image, block, bounds)
+            uniformity_data = None if bubble_mask is None else self._prepare_uniformity(bubble_mask)
             background_is_uniform, uniformity_reason = self._is_fast_fill_bubble_background_uniform(
-                image, block, bounds, crop_mask, bubble_mask=bubble_mask
+                image, block, bounds, crop_mask, bubble_mask=bubble_mask, uniformity_data=uniformity_data
             )
             if background_is_uniform:
                 uniformity_mask = self._get_fast_fill_uniformity_mask(
@@ -642,7 +650,7 @@ class InpaintingHandler:
                 # A different routing mask still needs its independent check.
                 if not np.array_equal(uniformity_mask, crop_mask):
                     background_is_uniform, uniformity_reason = self._is_fast_fill_bubble_background_uniform(
-                        image, block, bounds, uniformity_mask, bubble_mask=bubble_mask
+                        image, block, bounds, uniformity_mask, bubble_mask=bubble_mask, uniformity_data=uniformity_data
                     )
             if not background_is_uniform:
                 logger.info("Inpaint fast-fill: block[%d] routed to NN (%s)", idx, uniformity_reason)
@@ -781,7 +789,7 @@ class InpaintingHandler:
                     # Saved segmentation strokes can bridge into a neighbouring, overlapping
                     # bubble after dilation. Only paint the pixels inside this bubble; leave
                     # the rest in the residual for the neighbouring bubble's cleanup pass.
-                    applied_region = np.isin(labeled_fill, keep_labels) & bubble_mask
+                    applied_region = labels_in(labeled_fill, keep_labels, num_labels) & bubble_mask
                 else:
                     applied_region = np.zeros_like(fill_region)
         else:
@@ -791,16 +799,19 @@ class InpaintingHandler:
         soft_mask = np.clip(soft_mask, 0.0, 1.0)[..., np.newaxis]
         
         if bubble_mask is not None:
-            soft_mask = soft_mask * bubble_mask[..., np.newaxis]
+            soft_mask *= bubble_mask[..., np.newaxis]
         crop_f = crop.astype(np.float32)
         fill_rgb = np.asarray(fill_color, dtype=np.float32).reshape(1, 1, -1)
-        blended = crop_f * (1.0 - soft_mask) + fill_rgb * soft_mask
-        cleaned_image[y1:y2, x1:x2] = np.clip(np.round(blended), 0, 255).astype(np.uint8)
+        np.multiply(crop_f, 1.0 - soft_mask, out=crop_f)
+        crop_f += fill_rgb * soft_mask
+        np.round(crop_f, out=crop_f)
+        np.clip(crop_f, 0, 255, out=crop_f)
+        cleaned_image[y1:y2, x1:x2] = crop_f.astype(np.uint8)
         residual_crop[applied_region] = 0
         return True, color_reason
 
     def _get_associated_residual_components(self, residual_crop: np.ndarray, masked_region: np.ndarray) -> np.ndarray:
-        residual_binary = (residual_crop > 0).astype(np.uint8)
+        residual_binary = residual_crop > 0
         if not np.any(residual_binary):
             return masked_region
 
@@ -821,7 +832,7 @@ class InpaintingHandler:
         if overlap_labels.size == 0:
             return masked_region
 
-        return np.isin(labels, overlap_labels)
+        return labels_in(labels, overlap_labels, num_labels)
 
     def _drop_tiny_residual_components(self, mask: np.ndarray, max_component_area: int = 256) -> tuple[np.ndarray, int]:
         if mask is None or not np.any(mask):
@@ -845,11 +856,24 @@ class InpaintingHandler:
 
         return pruned, dropped_pixels
 
-    def _residual_component_summary(self, mask: np.ndarray) -> tuple[int, int, tuple[int, int, int, int] | None]:
+    @staticmethod
+    def _residual_bounds(mask):
+        active = mask > 0
+        rows = np.flatnonzero(np.any(active, axis=1))
+        if not rows.size:
+            return None
+        cols = np.flatnonzero(np.any(active, axis=0))
+        return int(cols[0]), int(rows[0]), int(cols[-1]) + 1, int(rows[-1]) + 1
+
+    def _residual_component_summary(self, mask: np.ndarray, bounds=None) -> tuple[int, int, tuple[int, int, int, int] | None]:
         if mask is None or not np.any(mask):
             return 0, 0, None
 
-        binary = (mask > 0).astype(np.uint8)
+        bounds = self._residual_bounds(mask) if bounds is None else bounds
+        if bounds is None:
+            return 0, 0, None
+        x0, y0, x2, y2 = bounds
+        binary = mask[y0:y2, x0:x2] > 0
         num_labels, _labels, stats, _centroids = imk.connected_components_with_stats(
             binary,
             connectivity=8,
@@ -861,8 +885,8 @@ class InpaintingHandler:
         areas = stats[1:, imk.CC_STAT_AREA]
         largest_offset = int(np.argmax(areas))
         label = largest_offset + 1
-        x = int(stats[label, imk.CC_STAT_LEFT])
-        y = int(stats[label, imk.CC_STAT_TOP])
+        x = int(stats[label, imk.CC_STAT_LEFT]) + x0
+        y = int(stats[label, imk.CC_STAT_TOP]) + y0
         w = int(stats[label, imk.CC_STAT_WIDTH])
         h = int(stats[label, imk.CC_STAT_HEIGHT])
         return num_labels - 1, int(stats[label, imk.CC_STAT_AREA]), (x, y, w, h)
@@ -883,12 +907,17 @@ class InpaintingHandler:
         if working_mask is None or not np.any(working_mask):
             return working_image
 
-        contours, _ = imk.find_contours(working_mask)
+        residual_bounds = self._residual_bounds(working_mask)
+        if residual_bounds is None:
+            return working_image
+        rx1, ry1, rx2, ry2 = residual_bounds
+        contours, _ = imk.find_contours(working_mask[ry1:ry2, rx1:rx2])
+        contours = [contour + np.asarray([rx1, ry1], dtype=contour.dtype) for contour in contours]
         if not contours:
             return working_image
 
         if cleaned_blocks:
-            component_count, largest_area, largest_bbox = self._residual_component_summary(working_mask)
+            component_count, largest_area, largest_bbox = self._residual_component_summary(working_mask, residual_bounds)
             overlap_summary = self._summarize_mask_overlap_with_blocks(working_mask, blk_list, image)
             logger.info(
                 "Inpaint hybrid: residual mask remains after fast cleanup; running NN inpainting "

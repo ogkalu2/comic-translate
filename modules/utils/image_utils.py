@@ -1,6 +1,7 @@
 import numpy as np
 import base64
 import imkit as imk
+from imkit.components import labels_in
 from PySide6.QtGui import QColor
 from typing import Any
 
@@ -116,7 +117,7 @@ def build_bubble_clip_mask(
                 unique_labels = unique_labels[unique_labels > 0]
                 
                 if unique_labels.size > 0:
-                    bubble_mask = np.isin(labeled, unique_labels)
+                    bubble_mask = labels_in(labeled, unique_labels, num_labels)
                     
                     # The bubble box inside the crop is at:
                     b_y1_rel = by1 - crop_y1
@@ -282,7 +283,7 @@ def clip_mask_components_to_bubble(
     if keep_labels.size == 0:
         return np.zeros_like(mask)
 
-    kept_mask = np.isin(labeled_text, keep_labels)
+    kept_mask = labels_in(labeled_text, keep_labels, num_labels)
     kept_mask_clipped = kept_mask & bubble_clip
 
     if dilate_kernel_size > 0:
@@ -464,7 +465,7 @@ def _select_text_like_components(
                 keep_labels.add(label)
                 break
 
-    return np.where(np.isin(labels, list(keep_labels)), 255, 0).astype(np.uint8)
+    return np.where(labels_in(labels, list(keep_labels), num_labels), 255, 0).astype(np.uint8)
 
 def build_block_mask_data(
     img: np.ndarray,
