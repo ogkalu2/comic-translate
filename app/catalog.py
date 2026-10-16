@@ -17,6 +17,16 @@ _SETTINGS_KEY = "client_catalog/json"
 _SCHEMA_VERSION = 1
 
 
+def default_translator(catalog: dict[str, Any]) -> str:
+    """Resolve an advertised default without selecting an unavailable model."""
+    ids = [item["id"] for item in catalog.get("translators", [])
+           if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"]]
+    for candidate in (catalog.get("default_translator"), "Gemini-3.1-Flash-Lite"):
+        if isinstance(candidate, str) and candidate in ids:
+            return candidate
+    return ids[0] if ids else ""
+
+
 def _fallback_rendering(language: str) -> dict[str, bool | str]:
     return {
         "direction": "rtl" if language in {"Arabic", "Hebrew", "Persian"} else "ltr",
@@ -38,6 +48,7 @@ class ClientCatalog(QObject):
     def fallback() -> dict[str, Any]:
         return {
             "schema_version": _SCHEMA_VERSION,
+            "default_translator": "Gemini-3.1-Flash-Lite",
             "translators": [
                 {"id": "Gemini-3.1-Flash-Lite", "label": "Gemini-3.1-Flash-Lite", "credits": 1},
                 {"id": "GPT-4.1", "label": "GPT-4.1", "credits": 3},

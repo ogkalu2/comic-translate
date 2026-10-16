@@ -16,7 +16,7 @@ from app.account.auth.auth_client import AuthClient, USER_INFO_GROUP, \
     EMAIL_KEY, TIER_KEY, CREDITS_KEY, MONTHLY_CREDITS_KEY
 from app.account.config import API_BASE_URL, FRONTEND_BASE_URL
 from app.update_checker import UpdateChecker
-from app.catalog import ClientCatalog
+from app.catalog import ClientCatalog, default_translator
 from modules.utils.paths import get_user_data_dir, get_default_project_autosave_dir
 
 
@@ -78,7 +78,19 @@ class SettingsPage(QtWidgets.QWidget):
         self.catalog.refresh_async()
 
     def _apply_remote_catalog(self, catalog: dict) -> None:
+        self._catalog_default_translator = default_translator(catalog)
         self.ui.apply_remote_catalog(catalog)
+        settings = QSettings("ComicLabs", "ComicTranslate")
+        uses_default = getattr(self, '_translator_uses_default', settings.value(
+            'tools/translator_uses_default',
+            settings.value('tools/translator', '') in ('', 'Gemini-3.1-Flash-Lite'), type=bool
+        ))
+        self._translator_uses_default = uses_default
+        if uses_default:
+            self.ui.translator_combo.setCurrentIndex(
+                self.ui.translator_combo.findData(self._catalog_default_translator)
+            )
+        self._sync_extra_context_limit(self.ui.translator_combo.currentText())
         self.catalog_updated.emit(catalog)
 
     def _is_online(self) -> bool:
@@ -100,6 +112,7 @@ class SettingsPage(QtWidgets.QWidget):
         self.ui.theme_combo.currentTextChanged.connect(self.on_theme_changed)
         self.ui.lang_combo.currentTextChanged.connect(self.on_language_changed)
         self.ui.translator_combo.currentTextChanged.connect(self._sync_extra_context_limit)
+        self.ui.translator_combo.activated.connect(self._on_translator_selected)
         self.ui.font_browser.sig_files_changed.connect(self.import_font)
         self.ui.shortcuts_page.shortcut_changed.connect(self.on_shortcut_changed)
         self.ui.sign_in_button.clicked.connect(self.start_sign_in)
@@ -107,6 +120,9 @@ class SettingsPage(QtWidgets.QWidget):
         self.ui.sign_out_button.clicked.connect(self.sign_out)
         self.ui.check_update_button.clicked.connect(self.check_for_updates)
         self._sync_extra_context_limit(self.ui.translator_combo.currentText())
+
+    def _on_translator_selected(self, _index: int) -> None:
+        self._translator_uses_default = False
 
     def _sync_extra_context_limit(self, translator: str) -> None:
         normalized = self.ui.reverse_mappings.get(translator, translator)
@@ -304,6 +320,8 @@ class SettingsPage(QtWidgets.QWidget):
         for key, value in all_settings.items():
             process_group(key, value, settings)
 
+        settings.setValue('tools/translator_uses_default', self._translator_uses_default)
+
         # Remove deprecated export keys from older versions.
         settings.beginGroup('export')
         settings.remove('auto_save')
@@ -344,7 +362,12 @@ class SettingsPage(QtWidgets.QWidget):
 
         # Load tools settings
         settings.beginGroup('tools')
-        translator = settings.value('translator', 'Gemini-3.1-Flash-Lite')
+        self._translator_uses_default = settings.value(
+            'translator_uses_default',
+            settings.value('translator', '') in ('', 'Gemini-3.1-Flash-Lite'), type=bool
+        )
+        translator = (self._catalog_default_translator if self._translator_uses_default
+                      else settings.value('translator', ''))
         translated_translator = self.ui.reverse_mappings.get(translator, translator)
         translator_index = self.ui.translator_combo.findData(translator)
         if translator_index < 0:
