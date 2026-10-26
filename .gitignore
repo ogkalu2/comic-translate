@@ -24,3 +24,6 @@ demo_*.py
 benchmarks/
 
 scripts
+
+# Keep the free-text outline regression test.
+!/tests/test_free_text_outline_mask.py

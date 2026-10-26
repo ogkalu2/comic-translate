@@ -460,7 +460,13 @@ def build_block_mask_data(
         )
     else:
         dil_kernel = np.ones((kernel_size, kernel_size), np.uint8)
-        dilated_crop_mask = imk.dilate(crop_mask, dil_kernel, iterations=dilate_iterations)
+        # Thick white outlines can join bright scenery and be filtered out as
+        # background. Cover their outer rim so AOT does not recreate the white
+        # lettering. At the default 5x5 kernel, two extra passes add four pixels.
+        has_bubble = (getattr(blk, "text_class", None) == "text_bubble"
+                      and getattr(blk, "bubble_xyxy", None) is not None)
+        iterations = dilate_iterations if has_bubble else dilate_iterations + 2
+        dilated_crop_mask = imk.dilate(crop_mask, dil_kernel, iterations=iterations)
 
     if clip_to_bubble and getattr(blk, "text_class", None) == "text_bubble" and getattr(blk, "bubble_xyxy", None) is not None:
         # The generated stroke is dilated again when rasterized. Retain the
