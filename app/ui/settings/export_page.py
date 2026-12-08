@@ -18,11 +18,13 @@ class ExportPage(QtWidgets.QWidget):
         self.raw_text_checkbox = MCheckBox(self.tr("Export Raw Text"))
         self.translated_text_checkbox = MCheckBox(self.tr("Export Translated text"))
         self.inpainted_image_checkbox = MCheckBox(self.tr("Export Inpainted Image"))
+        self.translated_images_checkbox = MCheckBox(self.tr("Export Translated Images"))
 
         layout.addWidget(batch_label)
         layout.addWidget(batch_note)
         layout.addWidget(self.raw_text_checkbox)
         layout.addWidget(self.translated_text_checkbox)
         layout.addWidget(self.inpainted_image_checkbox)
+        layout.addWidget(self.translated_images_checkbox)
 
         layout.addStretch(1)

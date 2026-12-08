@@ -24,6 +24,7 @@ from modules.rendering.render import get_best_render_area, pyside_word_wrap, is_
 from modules.utils.device import resolve_device
 from modules.utils.exceptions import InsufficientCreditsException
 from app.path_materialization import ensure_path_materialized
+from app.ui.canvas.save_renderer import ImageSaveRenderer
 from app.ui.canvas.text_item import OutlineInfo, OutlineType
 from app.ui.canvas.text.text_item_properties import TextItemProperties
 from app.ui.messages import Messages
@@ -449,6 +450,23 @@ class BatchProcessor:
             self.main_page.image_states[image_path].update({
                 'blk_list': blk_list                   
             })
+
+            # Final translated image export: same rendering as the ZIP branch of
+            # Export All Images, stopped before zipping (folder of image files).
+            if export_settings.get('export_translated_images'):
+                translated_path = os.path.join(
+                    directory, f"comic_translate_{timestamp}", "translated_images", archive_bname
+                )
+                if not os.path.exists(translated_path):
+                    os.makedirs(translated_path, exist_ok=True)
+                translated_renderer = ImageSaveRenderer(image)
+                translated_renderer.apply_patches(patches)
+                translated_renderer.add_state_to_image(
+                    self.main_page.image_states[image_path]['viewer_state']
+                )
+                translated_renderer.save_image(
+                    os.path.join(translated_path, f"{base_name}{extension}")
+                )
 
             # Notify UI that this page's render state is finalized.
             # This enables a deterministic refresh when the user navigates to this page

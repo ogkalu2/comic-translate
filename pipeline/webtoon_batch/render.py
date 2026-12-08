@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import logging
 import os
 from types import SimpleNamespace
@@ -268,3 +269,20 @@ class RenderMixin:
                 encoding="UTF-8",
             ) as f:
                 f.write(translated_text)
+
+        if export_settings.get("export_translated_images"):
+            translated_state = copy.deepcopy(
+                self.main_page.image_states[image_path].get("viewer_state", {})
+            )
+            translated_renderer = ImageSaveRenderer(image)
+            translated_renderer.apply_patches(self.final_patches_for_save.get(image_path, []))
+            translated_renderer.add_state_to_image(translated_state, page_idx, self.main_page)
+            path = os.path.join(
+                directory,
+                f"comic_translate_{timestamp}",
+                "translated_images",
+                archive_bname,
+            )
+            if not os.path.exists(path):
+                os.makedirs(path, exist_ok=True)
+            translated_renderer.save_image(os.path.join(path, f"{base_name}{extension}"))
